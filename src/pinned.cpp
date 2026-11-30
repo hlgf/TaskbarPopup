@@ -1,10 +1,10 @@
-// 读取用户固定在任务栏上的应用。
+// 读取迷你任务栏最前面的快捷方式，支持两种来源：
 //
-//   - 普通桌面程序：%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar 里的 .lnk
-//   - 应用商店应用：没有 .lnk，只以 AppUserModelID 的形式记录在注册表 Taskband\Favorites 里
+//   - 系统任务栏固定应用：普通程序读 TaskBar 文件夹里的 .lnk，应用商店应用从
+//     注册表 Taskband\Favorites 里的 AppUserModelID 解析；
+//   - 用户自定义快捷方式：读设置里保存的 .lnk / .url / .exe 完整路径。
 //
-// Favorites 是资源管理器内部的二进制格式。只列出能在里面确认的快捷方式和应用，
-// 按它们在 Favorites 里的位置排序。
+// 两种模式由 Settings::pinnedSource 切换，具体加载逻辑互不影响。
 #include "common.h"
 
 #include <commoncontrols.h>
@@ -20,15 +20,24 @@ constexpr size_t kNotFound = static_cast<size_t>(-1);
 // IID_IImageList，MinGW 的 uuid 库里没有，自己定义
 constexpr IID kIidImageList = {0x46EB5926, 0x582E, 0x4017, {0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50}};
 
-struct Cache {
+struct SystemCache {
     FILETIME folderTime = {};
     std::vector<BYTE> favorites;
     int iconPx = 0;
     bool valid = false;
     std::vector<PinnedApp> apps;
 };
-Cache s_cache;
+struct CustomCache {
+    int iconPx = 0;
+    std::vector<std::wstring> shortcuts;
+    bool valid = false;
+    std::vector<PinnedApp> apps;
+};
+SystemCache s_systemCache;
+CustomCache s_customCache;
 std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> s_iconCache;  // key: 启动路径 + 尺寸
+
+// ---------------- 系统任务栏固定应用 ----------------
 
 std::wstring PinnedFolder() {
     wchar_t appdata[MAX_PATH] = {};
@@ -86,7 +95,6 @@ size_t ShortcutPosition(const std::vector<BYTE>& blob, const std::wstring& name)
         if (size > blob.size() - i || offset < kHeaderSize || offset >= size) continue;
         if (ShortcutNameAt(blob, i + offset, i + size, name)) return i + offset;
     }
-
     // 兼容存为单独文件名或带路径的完整字符串的记录。
     for (size_t i = 0; i + (name.size() + 1) * 2 <= blob.size(); ++i) {
         wchar_t before = i >= 2 ? CharAt(blob, i - 2) : 0;
@@ -143,16 +151,20 @@ std::vector<std::pair<size_t, std::wstring>> FindAumids(const std::vector<BYTE>&
     return result;
 }
 
-// IShellItemImageFactory 给的 32 位 DIB（预乘 alpha）→ GDI+ 位图
+// ---------------- 图标与外壳项 ----------------
+
+// IShellItemImageFactory 给的 32 位 DIB → GDI+ 位图。
+// 外壳给的是直通 alpha（ARGB）不是预乘的：实测半透明像素里 RGB 经常大于 alpha，
+// 当预乘画的话边缘会发白发亮（看上去就是毛刺），所以这里按 ARGB 存。
 std::shared_ptr<Gdiplus::Bitmap> BitmapFromDib(HBITMAP hbmp) {
     DIBSECTION ds = {};
     if (GetObjectW(hbmp, sizeof(ds), &ds) != sizeof(ds) || ds.dsBm.bmBitsPixel != 32 || !ds.dsBm.bmBits) return nullptr;
     int w = ds.dsBm.bmWidth, h = ds.dsBm.bmHeight;
     bool bottomUp = ds.dsBmih.biHeight > 0;
-    auto bmp = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
+    auto bmp = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
     Gdiplus::Rect rect(0, 0, w, h);
     Gdiplus::BitmapData data;
-    if (bmp->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &data) != Gdiplus::Ok) return nullptr;
+    if (bmp->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &data) != Gdiplus::Ok) return nullptr;
     bool anyAlpha = false;
     for (int y = 0; y < h; ++y) {
         int srcRow = bottomUp ? h - 1 - y : y;
@@ -175,7 +187,38 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromDib(HBITMAP hbmp) {
     return blank ? nullptr : bmp;
 }
 
-// 备用：从系统图像列表取图标（32 或 48 像素）
+// .lnk：直接取链接目标（或它指定的图标）的大图标，取最大的一张再缩到实际大小。
+// 不取 .lnk 自己的图标，那张是带快捷方式小箭头的合成图，缩到二三十像素时箭头会糊成一团
+bool ShortcutIcon(const std::wstring& lnk, int srcPx, std::shared_ptr<Gdiplus::Bitmap>& icon) {
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return false;
+    std::wstring source;
+    int index = 0;
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
+        if (SUCCEEDED(file->Load(lnk.c_str(), STGM_READ))) {
+            wchar_t iconPath[MAX_PATH * 2] = {};
+            if (SUCCEEDED(link->GetIconLocation(iconPath, ARRAYSIZE(iconPath), &index)) && iconPath[0])
+                source = iconPath;
+            else {
+                wchar_t target[MAX_PATH * 2] = {};
+                if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, 0)) && target[0]) source = target;
+            }
+        }
+        file->Release();
+    }
+    link->Release();
+    if (source.empty() || GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    HICON large = nullptr;
+    UINT size = static_cast<UINT>(MAKELONG(std::min(srcPx, 256), 16));
+    if (FAILED(SHDefExtractIconW(source.c_str(), index, 0, &large, nullptr, size)) || !large) return false;
+    icon = BitmapFromIcon(large);
+    DestroyIcon(large);
+    return icon != nullptr;
+}
+
+// 备用：从系统图像列表取图标（32 / 48 / 256 像素）
 std::shared_ptr<Gdiplus::Bitmap> IconFromImageList(IShellItem* item, int iconPx) {
     std::shared_ptr<Gdiplus::Bitmap> result;
     PIDLIST_ABSOLUTE pidl = nullptr;
@@ -183,8 +226,9 @@ std::shared_ptr<Gdiplus::Bitmap> IconFromImageList(IShellItem* item, int iconPx)
     SHFILEINFOW sfi = {};
     if (SHGetFileInfoW(reinterpret_cast<LPCWSTR>(pidl), 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX)) {
         IImageList* list = nullptr;
-        if (SUCCEEDED(SHGetImageList(iconPx > 32 ? SHIL_EXTRALARGE : SHIL_LARGE, kIidImageList,
-                                     reinterpret_cast<void**>(&list)))) {
+        int shil = iconPx > 64 ? 0x4 : (iconPx > 32 ? SHIL_EXTRALARGE : SHIL_LARGE);  // 0x4 = SHIL_JUMBO（256）
+        if (SUCCEEDED(SHGetImageList(shil, kIidImageList, reinterpret_cast<void**>(&list))) ||
+            (shil == 0x4 && SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, kIidImageList, reinterpret_cast<void**>(&list))))) {
             HICON icon = nullptr;
             if (SUCCEEDED(list->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &icon)) && icon) {
                 result = BitmapFromIcon(icon);
@@ -197,7 +241,9 @@ std::shared_ptr<Gdiplus::Bitmap> IconFromImageList(IShellItem* item, int iconPx)
     return result;
 }
 
-// 通过外壳取显示名称和图标；.lnk 和 shell:AppsFolder\<AUMID> 都能用
+std::wstring ExtensionOf(const std::wstring& path);  // 定义在下面
+
+// 通过外壳取显示名称和图标；.lnk、.url、.exe、shell:AppsFolder\<AUMID> 都能用
 bool DescribeItem(const std::wstring& parsingName, int iconPx, std::wstring& name,
                   std::shared_ptr<Gdiplus::Bitmap>& icon) {
     IShellItem* item = nullptr;
@@ -214,30 +260,37 @@ bool DescribeItem(const std::wstring& parsingName, int iconPx, std::wstring& nam
     if (cached != s_iconCache.end()) {
         icon = cached->second;
     } else {
+        // .lnk 先取链接目标（或它指定的图标）最大的那张，别用快捷方式自己带小箭头的合成图
+        if (ExtensionOf(parsingName) == L".lnk") ShortcutIcon(parsingName, 256, icon);
         IShellItemImageFactory* factory = nullptr;
-        if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&factory)))) {
+        if (!icon && SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&factory)))) {
             HBITMAP hbmp = nullptr;
-            if (SUCCEEDED(factory->GetImage(SIZE{iconPx, iconPx}, SIIGBF_ICONONLY, &hbmp)) && hbmp) {
+            // 按实际要画的像素尺寸要：外壳会从最合适的那张图标缩放出这个大小
+            if (SUCCEEDED(factory->GetImage(SIZE{iconPx, iconPx}, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbmp)) && hbmp) {
                 icon = BitmapFromDib(hbmp);
                 DeleteObject(hbmp);
             }
             factory->Release();
         }
         if (!icon) icon = IconFromImageList(item, iconPx);
-        s_iconCache[key] = icon;
+        // 从大图取来的统一缩到实际显示的像素大小（只缩一次）
+        if (icon) icon = FitIcon(icon, iconPx);
+        // 取不到图标时先不缓存，下次弹出再试一次，避免一次失败后一直显示空白
+        if (icon) s_iconCache[key] = icon;
     }
     item->Release();
     return true;
 }
 
-std::vector<PinnedApp> Load(const std::wstring& folder, const std::vector<BYTE>& favorites, int iconPx) {
+// ---------------- 系统固定应用加载 ----------------
+
+std::vector<PinnedApp> LoadSystem(const std::wstring& folder, const std::vector<BYTE>& favorites, int iconPx) {
     struct Entry {
         size_t order;
         std::wstring sortName;
         PinnedApp app;
     };
     std::vector<Entry> entries;
-
     // 1. 固定列表里确认过的 .lnk，跳过取消固定后可能残留在文件夹中的文件
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW((folder + L"\\*.lnk").c_str(), &fd);
@@ -260,7 +313,6 @@ std::vector<PinnedApp> Load(const std::wstring& folder, const std::vector<BYTE>&
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
-
     // 2. Favorites 里的应用商店应用（.lnk 已经代表了的跳过）
     for (auto& [pos, id] : FindAumids(favorites)) {
         bool dup = std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.app.aumid == id; });
@@ -276,7 +328,6 @@ std::vector<PinnedApp> Load(const std::wstring& folder, const std::vector<BYTE>&
             continue;
         entries.push_back(std::move(e));
     }
-
     // 按 Favorites 里的顺序排，同一位置按名称排
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         if (a.order != b.order) return a.order < b.order;
@@ -287,27 +338,111 @@ std::vector<PinnedApp> Load(const std::wstring& folder, const std::vector<BYTE>&
     return apps;
 }
 
-}  // namespace
-
-std::vector<PinnedApp> LoadPinnedApps(int iconPx) {
+std::vector<PinnedApp> LoadSystemPinned(int iconPx) {
     std::wstring folder = PinnedFolder();
     FILETIME folderTime = FolderWriteTime(folder);
     std::vector<BYTE> favorites = ReadFavorites();
-
     // 固定的应用没变就直接用上次的结果，弹出更快
-    if (s_cache.valid && s_cache.iconPx == iconPx && CompareFileTime(&s_cache.folderTime, &folderTime) == 0 &&
-        s_cache.favorites == favorites)
-        return s_cache.apps;
-
-    s_cache.apps = Load(folder, favorites, iconPx);
-    s_cache.folderTime = folderTime;
-    s_cache.favorites = std::move(favorites);
-    s_cache.iconPx = iconPx;
-    s_cache.valid = true;
-    return s_cache.apps;
+    if (s_systemCache.valid && s_systemCache.iconPx == iconPx &&
+        CompareFileTime(&s_systemCache.folderTime, &folderTime) == 0 && s_systemCache.favorites == favorites)
+        return s_systemCache.apps;
+    s_systemCache.apps = LoadSystem(folder, favorites, iconPx);
+    s_systemCache.folderTime = folderTime;
+    s_systemCache.favorites = std::move(favorites);
+    s_systemCache.iconPx = iconPx;
+    s_systemCache.valid = true;
+    return s_systemCache.apps;
 }
 
-// 判断一个窗口是不是这个固定应用的：两边都有 AppUserModelID 时比较 ID，否则比较程序路径
+// ---------------- 自定义快捷方式加载 ----------------
+
+std::wstring FileStem(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) name.resize(dot);
+    return name;
+}
+
+// 外壳命名空间里的项：回收站、此电脑、网络这类，写成 ::{CLSID}，磁盘上没有这个文件
+bool IsShellItemPath(const std::wstring& path) { return path.size() >= 2 && path[0] == L':' && path[1] == L':'; }
+
+std::wstring ExtensionOf(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return {};
+    return ToLower(path.substr(dot));
+}
+
+std::vector<PinnedApp> LoadCustom(const std::vector<std::wstring>& shortcuts, int iconPx) {
+    std::vector<PinnedApp> apps;
+    apps.reserve(shortcuts.size());
+    for (const std::wstring& path : shortcuts) {
+        if (path.empty()) continue;
+        // 回收站、网络这类是外壳项（::{...}），不是文件，不能按文件属性过滤掉
+        if (!IsShellItemPath(path)) {
+            DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        }
+
+        PinnedApp app;
+        app.launch = path;
+        std::wstring ext = ExtensionOf(path);
+        if (ext == L".lnk") {
+            ReadShortcut(app.launch, app.exePath, app.aumid);
+            app.exePath = ToLower(app.exePath);
+            app.aumid = ToLower(app.aumid);
+        } else if (ext == L".exe") {
+            app.exePath = ToLower(path);
+        }
+        if (!DescribeItem(app.launch, iconPx, app.name, app.icon) || app.name.empty()) app.name = FileStem(path);
+        if (!app.icon && !app.exePath.empty()) {  // .lnk 的图标拿不到时，按目标程序再试一次
+            std::wstring ignored;
+            DescribeItem(app.exePath, iconPx, ignored, app.icon);
+        }
+        if (app.name.empty()) app.name = path;
+        apps.push_back(std::move(app));
+    }
+    return apps;
+}
+
+std::vector<PinnedApp> LoadCustomPinned(int iconPx) {
+    // 快捷方式没变、图标尺寸没变就直接用上次的结果，弹出更快
+    if (s_customCache.valid && s_customCache.iconPx == iconPx && s_customCache.shortcuts == g_settings.shortcuts)
+        return s_customCache.apps;
+    s_customCache.apps = LoadCustom(g_settings.shortcuts, iconPx);
+    s_customCache.shortcuts = g_settings.shortcuts;
+    s_customCache.iconPx = iconPx;
+    s_customCache.valid = true;
+    return s_customCache.apps;
+}
+
+}  // namespace
+
+// 自定义快捷方式显示的名字：外壳项问外壳要（“回收站”“网络”），普通文件用文件名去掉扩展名
+std::wstring ShortcutDisplayName(const std::wstring& path) {
+    if (IsShellItemPath(path)) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
+            PWSTR name = nullptr;
+            std::wstring out;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && name) {
+                out = name;
+                CoTaskMemFree(name);
+            }
+            item->Release();
+            if (!out.empty()) return out;
+        }
+    }
+    return FileStem(path);
+}
+
+std::vector<PinnedApp> LoadPinnedApps(int iconPx) {
+    if (g_settings.pinnedSource == kPinnedSourceCustom) return LoadCustomPinned(iconPx);
+    return LoadSystemPinned(iconPx);
+}
+
+// 判断一个窗口是不是这个快捷方式的：两边都有 AppUserModelID 时比较 ID，否则比较程序路径
 bool PinMatchesWindow(const PinnedApp& pin, const WindowEntry& window) {
     if (!pin.aumid.empty() && !window.aumid.empty()) return pin.aumid == window.aumid;
     if (!pin.exePath.empty()) return pin.exePath == window.exePath;
@@ -361,8 +496,129 @@ std::shared_ptr<Gdiplus::Bitmap> ShellItemIcon(const std::wstring& parsingName, 
 }
 
 void Pinned_ClearCache() {
-    s_cache = Cache();
+    s_systemCache = SystemCache();
+    s_customCache = CustomCache();
     s_iconCache.clear();
+}
+
+std::vector<std::wstring> Pinned_BrowseShortcuts(HWND owner) {
+    std::vector<std::wstring> result;
+    // 先选从哪加：回收站、网络这类是外壳命名空间里的项，文件选择框里选不到，单独列出来
+    POINT at;
+    GetCursorPos(&at);
+    std::vector<std::wstring> places = {Tr(L"浏览文件..."), Tr(L"回收站"), Tr(L"此电脑"), Tr(L"网络"), Tr(L"控制面板")};
+    int pick = GlassMenu_Show(owner, at, places);
+    if (pick < 0) return result;
+    static const wchar_t* const kShellItems[] = {
+        L"::{645FF040-5081-101B-9F08-00AA002F954E}",  // 回收站
+        L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",  // 此电脑
+        L"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",  // 网络
+        L"::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}",  // 控制面板
+    };
+    if (pick > 0 && pick <= static_cast<int>(ARRAYSIZE(kShellItems))) {
+        result.emplace_back(kShellItems[pick - 1]);
+        return result;
+    }
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
+    // 从“桌面”打开：自己的桌面和公用桌面的快捷方式都在（装在公用桌面的程序像 HeidiSQL 也能选到）
+    IShellItem* desktop = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:Desktop", nullptr, IID_PPV_ARGS(&desktop)))) {
+        dialog->SetFolder(desktop);
+        desktop->Release();
+    }
+    COMDLG_FILTERSPEC filter[] = {{Tr(L"快捷方式 (*.lnk;*.url)"), L"*.lnk;*.url"},
+                                  {Tr(L"程序 (*.exe)"), L"*.exe"},
+                                  {Tr(L"所有文件 (*.*)"), L"*.*"}};
+    dialog->SetFileTypes(static_cast<UINT>(ARRAYSIZE(filter)), filter);
+    dialog->SetTitle(Tr(L"添加快捷方式"));
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+        dialog->SetOptions(static_cast<FILEOPENDIALOGOPTIONS>(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST));
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItemArray* items = nullptr;
+        if (SUCCEEDED(dialog->GetResults(&items))) {
+            DWORD count = 0;
+            items->GetCount(&count);
+            for (DWORD i = 0; i < count; ++i) {
+                IShellItem* item = nullptr;
+                if (FAILED(items->GetItemAt(i, &item))) continue;
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result.emplace_back(path);
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+            items->Release();
+        }
+    }
+    dialog->Release();
+    return result;
+}
+
+std::vector<std::wstring> Pinned_BrowseFolders(HWND owner) {
+    std::vector<std::wstring> result;
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return result;
+    dialog->SetTitle(Tr(L"选择文件夹"));
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+        dialog->SetOptions(static_cast<FILEOPENDIALOGOPTIONS>(options | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT |
+                                                             FOS_FILEMUSTEXIST));
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItemArray* items = nullptr;
+        if (SUCCEEDED(dialog->GetResults(&items))) {
+            DWORD count = 0;
+            items->GetCount(&count);
+            for (DWORD i = 0; i < count; ++i) {
+                IShellItem* item = nullptr;
+                if (FAILED(items->GetItemAt(i, &item))) continue;
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result.emplace_back(path);
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+            items->Release();
+        }
+    }
+    dialog->Release();
+    return result;
+}
+
+bool Pinned_AddShortcuts(const std::vector<std::wstring>& paths) {
+    bool added = false;
+    for (const std::wstring& path : paths) {
+        if (path.empty()) continue;
+        std::wstring key = ToLower(path);
+        bool exists = std::any_of(g_settings.shortcuts.begin(), g_settings.shortcuts.end(),
+                                  [&](const std::wstring& item) { return ToLower(item) == key; });
+        if (exists) continue;
+        g_settings.shortcuts.push_back(path);
+        added = true;
+    }
+    if (added) {
+        SaveSettings();
+        Pinned_ClearCache();
+        SettingsDialog_SettingsChanged();  // 设置页开着的话，列表跟着更新
+        Popup_Refresh();
+    }
+    return added;
+}
+
+bool Pinned_RemoveShortcut(const std::wstring& launch) {
+    std::wstring key = ToLower(launch);
+    auto it = std::find_if(g_settings.shortcuts.begin(), g_settings.shortcuts.end(),
+                           [&](const std::wstring& item) { return ToLower(item) == key; });
+    if (it == g_settings.shortcuts.end()) return false;
+    g_settings.shortcuts.erase(it);
+    SaveSettings();
+    Pinned_ClearCache();
+    SettingsDialog_SettingsChanged();
+    Popup_Refresh();
+    return true;
 }
 
 }  // namespace app

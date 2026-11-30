@@ -46,7 +46,7 @@ enum Theme { kThemeSystem, kThemeLight, kThemeDark };     // 跟随系统 / 浅�
 // 弹出迷你任务栏 / 固定前台的小窗口 / 把窗口移到下一块屏幕 / 在下一块屏幕弹出迷你任务栏 / 只弹出底部的 / 只弹出侧边的
 enum HotkeyId {
     kHotkeyPopup, kHotkeyPin, kHotkeyMove, kHotkeyNextScreen, kHotkeyBottom, kHotkeySide,
-    kHotkeyLeft, kHotkeyRight, kHotkeySettings, kHotkeyCount
+    kHotkeyLeft, kHotkeyRight, kHotkeySettings, kHotkeyShowShortcuts, kHotkeyShowMode, kHotkeyCount
 };
 enum TrayStyle { kTrayStacked, kTrayRow };                  // 托盘图标：小图标两行堆叠 / 和应用一样大横着排
 // 在底边时的对齐：跟随系统任务栏的对齐方式 / 居中 / 靠左 / 靠右 / 自定义（编辑模式里拖到的位置，见 popupOffset）。
@@ -55,7 +55,10 @@ enum PopupAlign { kAlignSystem, kAlignCenter, kAlignLeft, kAlignRight, kAlignCus
 enum Language { kLangSystem, kLangChinese, kLangEnglish };  // 界面语言
 // 迷你任务栏弹在屏幕哪条边：底边横排 / 左边、右边竖排 / 底部和左边、底部和右边两条一起弹出（各放各的模块）
 enum PopupEdge { kEdgeBottom, kEdgeLeft, kEdgeRight, kEdgeBottomLeft, kEdgeBottomRight, kEdgeAll };
-constexpr int kPopupPanelCount = 3;
+// 显示方式：长显（一直显示、不自动收起）/ 弹出（平时收起，用快捷键、停在屏幕边上才弹）
+enum MiniShowMode { kShowAlways, kShowPopup };
+// 面板数：0 号是主的那条，1、2 号是底部和侧边一起时的另两条；3 号往上给长显时其它屏幕上的用（每块屏幕一条）
+constexpr int kPopupPanelCount = 8;
 constexpr int PopupBarCount(int placed) {
     return placed == kEdgeAll ? 3 : placed == kEdgeBottomLeft || placed == kEdgeBottomRight ? 2 : 1;
 }
@@ -97,6 +100,13 @@ constexpr int kMinModuleScale = 50, kMaxModuleScale = 200;  // 模块大小，�
 constexpr int kMinLongPressMs = 200;
 constexpr int kMaxLongPressMs = 5000;
 constexpr int kDefaultLongPressMs = 1000;
+// 长按 Ctrl+Win 弹出收纳集的时长
+constexpr int kMinHubHoldMs = 200;
+constexpr int kMaxHubHoldMs = 5000;
+constexpr int kDefaultHubHoldMs = 800;
+// 鼠标停在屏幕边上弹出：停多久才弹、离边多少像素以内都算停在边上
+constexpr int kMinEdgeDwellMs = 100, kMaxEdgeDwellMs = 3000, kDefaultEdgeDwellMs = 350;
+constexpr int kMinEdgePopupPx = 1, kMaxEdgePopupPx = 24, kDefaultEdgePopupPx = 1;
 constexpr int kDefaultGlassTransparency = 60;  // 液态玻璃的透明度（0 – 100%），60 是原来的样子
 constexpr int kMaxPopupOffset = 1000;
 constexpr int kMinIconSize = 80, kMaxIconSize = 150;  // 图标大小，百分比
@@ -143,12 +153,25 @@ struct SideBarPlacement {
     int length = 0;
     int radius = 22;
 };
+// 迷你任务栏最前面快捷方式的来源
+enum PinnedSource { kPinnedSourceSystem = 0, kPinnedSourceCustom = 1 };
+// 收纳集里的一个标签：名字和里面的应用程序 / 文件夹
+struct HubTab {
+    std::wstring name;
+    std::vector<std::wstring> items;
+};
 struct Settings {
     bool autoHideOnFullscreen = true;  // 窗口最大化或全屏时隐藏任务栏
     bool alwaysHideTaskbar = false;    // 一直隐藏任务栏：没有窗口最大化时也藏着，鼠标碰到屏幕边上也不弹出
     bool longPressPopup = true;
     int longPressMs = 1000;
-    bool showPinnedApps = true;  // 迷你任务栏里显示固定在任务栏的应用
+    bool showPinnedApps = true;            // 迷你任务栏里显示快捷方式
+    int pinnedSource = kPinnedSourceSystem;  // 快捷方式来源：系统任务栏固定应用 / 自定义快捷方式
+    std::vector<std::wstring> shortcuts;   // 自定义快捷方式（.lnk/.url/.exe 的完整路径），按添加顺序显示
+    bool hubEnabled = false;               // 长按 Ctrl+Win 弹出收纳集
+    int hubHoldMs = kDefaultHubHoldMs;     // 弹出收纳集要按住多久
+    int hubPosX = -1, hubPosY = -1;        // 收纳集上次拖到的位置（屏幕坐标），-1 = 居中
+    std::vector<HubTab> hubTabs;           // 收纳集的标签和项目，按标签顺序显示
     ModuleSet modules[kSideCount];
     std::wstring savedLayout[kSideCount];  // 编辑模式里“保存当前布局”存下的，空 = 没存过
     int trayStyle = 0;           // 托盘图标的样式，见 TrayStyle
@@ -172,12 +195,16 @@ struct Settings {
     bool hotkeyHold[kHotkeyCount] = {};   // 长按触发，否则单按
     int hotkeyHoldMs[kHotkeyCount] = {kDefaultLongPressMs, kDefaultLongPressMs, kDefaultLongPressMs,
                                       kDefaultLongPressMs, kDefaultLongPressMs, kDefaultLongPressMs,
-                                      kDefaultLongPressMs, kDefaultLongPressMs, kDefaultLongPressMs};
+                                      kDefaultLongPressMs, kDefaultLongPressMs, kDefaultLongPressMs,
+                                      kDefaultLongPressMs, kDefaultLongPressMs};
     int glassStyle = kGlassLiquid;  // 迷你任务栏和设置窗口的材质
     int theme = kThemeSystem;       // 深色还是浅色
     int glassTransparency = kDefaultGlassTransparency;  // 迷你任务栏液态玻璃的透明度，百分比，深浅色共用
     bool flashAlert = true;    // 任务栏藏着时提醒新消息：程序闪烁时屏幕边亮起，迷你任务栏里它的图标变色
     bool edgePopup = false;    // 任务栏藏着时，鼠标停在迷你任务栏那条屏幕边上就弹出
+    int showMode = kShowPopup;  // 显示方式：长显（一直显示）/ 弹出
+    int edgePopupDwellMs = kDefaultEdgeDwellMs;  // 在边上停多久才弹出
+    int edgePopupPx = kDefaultEdgePopupPx;       // 离屏幕边多少像素以内都算停在边上
     bool clockSeconds = false; // 时钟显示秒
     bool clockWeekday = false; // 时钟显示星期
     bool clockDate = true;     // 时钟显示日期
@@ -281,6 +308,7 @@ constexpr UINT WM_APP_TRAY_LAUNCH = WM_APP + 7;   // 左键找不到图标时通
 constexpr UINT WM_APP_WINTAP = WM_APP + 8;        // 钩子线程通知：任务栏藏着时短按了 Win（wParam 是键码），交给 Popup_StartMenu
 constexpr UINT WM_APP_TRAY_PEEK = WM_APP + 10;    // 点托盘图标的线程要求：wParam 1 = 临时显示藏着的任务栏 lParam，0 = 藏回去，
                                                   // 2 = 只记下（资源管理器会自己把它升上来）。交给 Fullscreen_PeekTaskbar，返回 1 = 是本程序藏的
+constexpr UINT WM_APP_HUB = WM_APP + 9;           // 钩子线程通知：长按了 Ctrl+Win，弹出收纳集
 
 // ---------------- 最大化 / 全屏时隐藏任务栏 ----------------
 void Fullscreen_SetEnabled(bool enabled);
@@ -298,6 +326,8 @@ bool Fullscreen_PeekTaskbar(HWND tb, int mode);
 void Taskbar_RestoreAll();        // 启动、退出时：显示所有任务栏，关掉本程序打开的自动隐藏，窗口和桌面图标还原
 void Taskbar_EmergencyRestore(bool crash = true);  // 崩溃时：只把任务栏显示出来、关掉自动隐藏
 bool Taskbar_IsShownOn(HMONITOR monitor);  // 这块屏幕上的任务栏现在是否显示着（没被本程序藏起来）
+// 这块屏幕上的任务栏显示着，而且就停在这条边上（edge：PopupEdge）：鼠标停在那里是在系统任务栏上
+bool Taskbar_ShownOnEdge(HMONITOR monitor, int edge);
 bool Fullscreen_TaskbarHiddenOn(HMONITOR monitor);  // 本程序在这块屏幕上有隐藏任务栏
 bool IsNativeFullscreen(HWND hwnd, const RECT& rect, const RECT& screen);
 void Fullscreen_LogState();                // 把系统版本、各屏幕的工作区、任务栏位置写进诊断日志
@@ -342,7 +372,7 @@ void DesktopIcons_Finish(DWORD ms);     // 退出时：摆回去并结束线程�
 // ---------------- 键盘钩子（在单独的线程上运行）----------------
 bool Hook_Install();
 void Hook_Uninstall();
-void Hook_Configure(bool enabled, int thresholdMs);
+void Hook_Configure(bool enabled, int thresholdMs, bool hubEnabled, int hubThresholdMs);
 // 任务栏藏着时短按 Win 不直接交给系统，通知主线程（WM_APP_WINTAP）先弹迷你任务栏再打开开始菜单
 void Hook_SetTaskbarHidden(bool hidden);
 void SendStartMenu();
@@ -355,7 +385,7 @@ struct WindowEntry {
     HWND hwnd = nullptr;
     std::wstring title;
     std::shared_ptr<Gdiplus::Bitmap> icon;
-    std::wstring exePath;  // 小写，用来和固定的应用对应
+    std::wstring exePath;  // 小写，用来和自定义快捷方式对应
     std::wstring aumid;    // AppUserModelID，小写，可能为空
     bool active = false;
 };
@@ -365,18 +395,25 @@ std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR 
 bool IsTaskbarWindow(HWND h);  // 按任务栏 / Alt+Tab 的规则算是应用窗口
 void Windows_ClearCache();
 
-// ---------------- 固定在任务栏的应用 ----------------
+// ---------------- 自定义快捷方式 ----------------
 struct PinnedApp {
     std::wstring name;
-    std::wstring launch;   // 启动用：.lnk 路径，或 shell:AppsFolder\<AUMID>
+    std::wstring launch;   // 启动用：快捷方式或程序路径
     std::wstring exePath;  // 目标程序路径，小写，可能为空
     std::wstring aumid;    // AppUserModelID，小写，可能为空
     std::shared_ptr<Gdiplus::Bitmap> icon;
 };
-std::vector<PinnedApp> LoadPinnedApps(int iconPx);
+std::vector<PinnedApp> LoadPinnedApps(int iconPx);  // 按 g_settings.pinnedSource 读系统固定应用或自定义快捷方式
 bool PinMatchesWindow(const PinnedApp& pin, const WindowEntry& window);
 void LaunchApp(const std::wstring& target);
 void ReadShortcut(const std::wstring& path, std::wstring& exePath, std::wstring& aumid);  // 读 .lnk，原样大小写
+
+// 自定义快捷方式列表：迷你任务栏和设置页共用
+std::vector<std::wstring> Pinned_BrowseShortcuts(HWND owner);  // 弹出位置菜单和文件选择框，返回选中的完整路径（外壳项是 ::{CLSID}）
+std::wstring ShortcutDisplayName(const std::wstring& path);    // 自定义快捷方式显示的名字（外壳项问外壳）
+std::vector<std::wstring> Pinned_BrowseFolders(HWND owner);    // 弹出文件夹选择框，返回选中的完整路径
+bool Pinned_AddShortcuts(const std::vector<std::wstring>& paths);  // 去重后加入并保存，返回是否有新增
+bool Pinned_RemoveShortcut(const std::wstring& launch);  // 按路径移除并保存
 
 // ---------------- 以管理员身份运行（elevation.cpp） ----------------
 constexpr wchar_t kRestartArg[] = L"--restart";  // 重新启动的新实例：等旧实例退出后再运行
@@ -417,10 +454,10 @@ void Apps_Stop();                // 退出前等后台线程结束
 std::shared_ptr<Gdiplus::Bitmap> ShellItemIcon(const std::wstring& parsingName, int iconPx);  // pinned.cpp，带缓存
 
 // ---------------- 右键菜单用到的外壳操作（app_menu.cpp）----------------
-// 格子是哪个应用：从窗口、固定的应用（.lnk 或 shell:AppsFolder\<ID>）凑出来
+// 格子是哪个应用：从窗口、自定义快捷方式（.lnk 或 shell:AppsFolder\<ID>）凑出来
 struct AppTarget {
-    std::wstring name;      // 应用名：固定的应用用它的名字，否则查开始菜单、程序的文件说明
-    std::wstring launch;    // 再开一个 / 打开：固定的应用的启动路径，应用商店应用的 shell:AppsFolder\<ID>，或者程序路径
+    std::wstring name;      // 应用名：自定义快捷方式用它的名字，否则查开始菜单、程序的文件说明
+    std::wstring launch;    // 再开一个 / 打开：自定义快捷方式的启动路径，应用商店应用的 shell:AppsFolder\<ID>，或者程序路径
     std::wstring runAs;     // 以管理员身份运行的对象（.lnk 或程序）；应用商店应用为空
     std::wstring location;  // 打开文件所在的位置时选中的文件；应用商店应用为空
     std::wstring exe;       // 打开“最近”里的文件用的程序（桌面程序的程序路径）；应用商店应用、找不到程序时为空
@@ -460,6 +497,10 @@ struct TrayApp {
     std::shared_ptr<Gdiplus::Bitmap> iconLarge;  // 程序本身的高清图标，和托盘图标看上去一样才有：比 icon 画得大时用
     bool promoted = false;  // 用户设成在任务栏上一直显示
     std::vector<GUID> iconGuids;  // 同一个程序可能留下多条托盘图标记录
+    // Win10 老式托盘：图标在“隐藏的图标”工具栏里的序号、属于哪个窗口。
+    // 右键直接按序号算位置去点，不靠名字（有的程序提示文字是空的，图标还可能排在窗口外面）
+    int toolbarItem = -1;
+    HWND notifyHwnd = nullptr;
 };
 struct TrayMenuAnchor {
     POINT at{};    // 点击的格子旁，屏幕坐标
@@ -512,9 +553,23 @@ void Popup_EndPreview();  // 马上收起预览
 void Popup_FitTrayBoxes(ModuleSet (&sets)[kSideCount], int style);
 void Popup_Configure();   // 按设置开关“鼠标停在屏幕边上时弹出”
 void Popup_Refresh();     // 开着的话重画（比如要提醒的窗口变了）
+// 快捷键用：切换“显示快捷方式” / 在长显和弹出之间切换（和设置窗口里的开关一样，马上生效）
+void Popup_ToggleShowShortcuts();
+void Popup_ToggleShowMode();
 HMONITOR Popup_Monitor();  // 迷你任务栏开着（不算预览）时在哪块屏幕上，没开着为空
 void Popup_NextScreen();   // 在下一块屏幕上弹出（开着的话挪过去）
 void Popup_DisplayChanged();  // 屏幕变了：开着的话收起，记着的各屏亮度作废
+
+// ---------------- 收纳集（hub.cpp）----------------
+// 长按 Ctrl+Win 弹出、在屏幕正中显示的自定义面板：应用程序或文件夹排成格子，点一下打开。
+// 外观（材质、深浅、底色、圆角、透明度、图标大小）跟着设置里的「外观」走
+void Hub_Init();
+void Hub_Destroy();
+void Hub_Configure();  // 按设置开关长按 Ctrl+Win 弹出（钩子那边要的参数在 ApplySettings 里传）
+void Hub_Refresh();    // 列表换了：开着的话重开一遍
+void Hub_Show();
+void Hub_Hide();
+void Hub_Toggle();
 
 // ---------------- 消息提醒（attention.cpp）----------------
 // 程序在任务栏上闪烁（来了新消息）时记下它：迷你任务栏里它的格子变色；任务栏被本程序藏着时，
@@ -602,6 +657,12 @@ void Radios_Query(HWND notify);
 void Radios_Set(int radio, bool on, HWND notify);
 RadioInfo Radios_Get(int radio);
 void Radios_Stop();  // 退出前结束后台线程
+
+// ---------------- 玻璃小菜单（glass_menu.cpp）----------------
+// 和迷你任务栏、收纳集一样的玻璃样式，items 里是已经翻译好的文字。
+// 出现在 screenPt（屏幕坐标），右边 / 下边放不下时向左 / 向上翻。
+// 返回选中的下标，Esc、点到别处、失去焦点时返回 -1
+int GlassMenu_Show(HWND owner, POINT screenPt, const std::vector<std::wstring>& items);
 
 // ---------------- 设置窗口 ----------------
 void SettingsDialog_Show();
@@ -817,6 +878,10 @@ HMONITOR NextMonitor(HMONITOR monitor);       // MonitorsInOrder 里的下一块
 bool MoveWindowToMonitor(HWND hwnd, HMONITOR to);
 void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float radius);
 std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon);
+// 图标缩到实际显示的像素大小（只做一次高质量缩小），太小就没得缩了
+std::shared_ptr<Gdiplus::Bitmap> FitIcon(const std::shared_ptr<Gdiplus::Bitmap>& src, int px);
+// 画图标：位置和大小都落在整像素上，按原大小贴上去（不发虚）
+void DrawIcon(Gdiplus::Graphics& g, Gdiplus::Bitmap* bmp, const Gdiplus::RectF& r);
 double NowMs();        // 高精度时钟，毫秒
 DWORD WindowsBuild();  // 系统的内部版本号（Win10 2004 是 19041，Win11 从 22000 起），取不到时为 0
 // 诊断日志：g_settings.debugLog 打开时追加一行到 SettingsDir() 下的 debug.log，可以在任何线程上调用

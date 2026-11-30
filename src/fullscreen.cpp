@@ -1615,4 +1615,17 @@ bool Taskbar_IsShownOn(HMONITOR monitor) {
     return false;
 }
 
+bool Taskbar_ShownOnEdge(HMONITOR monitor, int edge) {
+    if (!Taskbar_IsShownOn(monitor)) return false;
+    // 任务栏停在哪条边是系统设置，各屏幕一样：问主任务栏就行
+    UINT at = ABE_BOTTOM;  // 资源管理器卡住时去问它会一直等，按最常见的底边算
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    APPBARDATA abd = {sizeof(abd)};
+    abd.hWnd = tray;
+    if (tray && !IsHungAppWindow(tray) && SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) at = abd.uEdge;
+    // 顶边的任务栏不占迷你任务栏的那三条边（迷你任务栏没有顶边）
+    return (at == ABE_BOTTOM && edge == kEdgeBottom) || (at == ABE_LEFT && edge == kEdgeLeft) ||
+           (at == ABE_RIGHT && edge == kEdgeRight);
+}
+
 }  // namespace app

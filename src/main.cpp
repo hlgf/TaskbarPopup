@@ -1,6 +1,6 @@
 // TaskbarPopup：Win11 任务栏增强
 //   1. 窗口最大化或全屏时隐藏任务栏，窗口铺满整个屏幕
-//   2. 长按 Win 键，从屏幕底部中央弹出迷你任务栏（含固定在任务栏的应用）
+//   2. 长按 Win 键，从屏幕底部中央弹出迷你任务栏（含自定义快捷方式）
 #include "common.h"
 
 #include <cmath>
@@ -32,7 +32,8 @@ UINT s_msgTaskbarCreated = 0;
 std::wstring s_balloonUrl;  // 最近一次弹出的气泡被点时要打开的网址，空 = 点了不做什么
 const wchar_t* const kHotkeyKeys[kHotkeyCount] = {L"PopupHotkey", L"PinHotkey",    L"MoveHotkey",
                                                   L"NextScreenHotkey", L"BottomHotkey", L"SideHotkey",
-                                                  L"LeftHotkey", L"RightHotkey", L"SettingsHotkey"};
+                                                  L"LeftHotkey", L"RightHotkey", L"SettingsHotkey",
+                                                  L"ShowShortcutsHotkey", L"ShowModeHotkey"};
 
 // 运行时画托盘图标：底部一条任务栏 + 向上的箭头
 HICON CreateAppIcon() {
@@ -198,6 +199,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_LONGPRESS:
             Log(L"长按 Win");
             Popup_Toggle();
+            return 0;
+
+        case WM_APP_HUB:
+            Log(L"长按 Ctrl+Win");
+            Hub_Toggle();
             return 0;
 
         case WM_HOTKEY:
@@ -746,6 +752,13 @@ void LoadSettings() {
     int ms = static_cast<int>(GetPrivateProfileIntW(L"General", L"LongPressMs", kDefaultLongPressMs, f.c_str()));
     g_settings.longPressMs = std::max(kMinLongPressMs, std::min(ms, kMaxLongPressMs));
     g_settings.showPinnedApps = GetPrivateProfileIntW(L"General", L"ShowPinnedApps", 1, f.c_str()) != 0;
+    g_settings.hubEnabled = GetPrivateProfileIntW(L"General", L"HubEnabled", 0, f.c_str()) != 0;
+    int hubMs = static_cast<int>(GetPrivateProfileIntW(L"General", L"HubHoldMs", kDefaultHubHoldMs, f.c_str()));
+    g_settings.hubHoldMs = std::max(kMinHubHoldMs, std::min(hubMs, kMaxHubHoldMs));
+    g_settings.hubPosX = static_cast<int>(GetPrivateProfileIntW(L"General", L"HubX", -1, f.c_str()));
+    g_settings.hubPosY = static_cast<int>(GetPrivateProfileIntW(L"General", L"HubY", -1, f.c_str()));
+    g_settings.pinnedSource = GetPrivateProfileIntW(L"General", L"PinnedSource", kPinnedSourceSystem, f.c_str());
+    if (g_settings.pinnedSource != kPinnedSourceCustom) g_settings.pinnedSource = kPinnedSourceSystem;
     ModuleSet legacySide;
     for (const ModuleKey& k : kModuleSetKeys) {
         int def = k.oldKey ? static_cast<int>(GetPrivateProfileIntW(L"General", k.oldKey, k.def, f.c_str())) : k.def;
@@ -770,6 +783,14 @@ void LoadSettings() {
         static_cast<int>(GetPrivateProfileIntW(L"General", L"IconGap", kDefaultIconGap, f.c_str())), 0, kMaxIconGap);
     g_settings.flashAlert = GetPrivateProfileIntW(L"General", L"FlashAlert", 1, f.c_str()) != 0;
     g_settings.edgePopup = GetPrivateProfileIntW(L"General", L"EdgePopup", 0, f.c_str()) != 0;
+    g_settings.showMode =
+        GetPrivateProfileIntW(L"General", L"ShowMode", kShowPopup, f.c_str()) == kShowAlways ? kShowAlways : kShowPopup;
+    g_settings.edgePopupDwellMs = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"General", L"EdgePopupDwellMs", kDefaultEdgeDwellMs, f.c_str())),
+        kMinEdgeDwellMs, kMaxEdgeDwellMs);
+    g_settings.edgePopupPx = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"General", L"EdgePopupPx", kDefaultEdgePopupPx, f.c_str())),
+        kMinEdgePopupPx, kMaxEdgePopupPx);
     g_settings.trayStyle = GetPrivateProfileIntW(L"General", L"TrayStyle", kTrayStacked, f.c_str()) == kTrayRow ? kTrayRow : kTrayStacked;
     int scale = static_cast<int>(GetPrivateProfileIntW(L"General", L"PopupScale", kDefaultPopupScale, f.c_str()));
     int edge = static_cast<int>(GetPrivateProfileIntW(L"General", L"PopupEdge", kEdgeBottom, f.c_str()));
@@ -818,6 +839,53 @@ void LoadSettings() {
         GetPrivateProfileStringW(L"General", key, fallback, buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
         return std::wstring(buf.data());
     };
+    // 自定义快捷方式的完整路径，用 | 隔开（Windows 路径里不会有 |）
+    g_settings.shortcuts.clear();
+    std::wstring shortcutList = text(L"Shortcuts");
+    for (size_t start = 0; start < shortcutList.size();) {
+        size_t end = shortcutList.find(L'|', start);
+        if (end == std::wstring::npos) end = shortcutList.size();
+        std::wstring path = shortcutList.substr(start, end - start);
+        if (!path.empty() && std::find(g_settings.shortcuts.begin(), g_settings.shortcuts.end(), path) ==
+                                  g_settings.shortcuts.end())
+            g_settings.shortcuts.push_back(path);
+        start = end + 1;
+    }
+    // 收纳集的标签和项目：HubTabCount 个标签，名字、项目分别存在 HubTabName<i>、HubTabItems<i>，项目用 | 隔开
+    g_settings.hubTabs.clear();
+    int hubTabCount = static_cast<int>(GetPrivateProfileIntW(L"General", L"HubTabCount", -1, f.c_str()));
+    if (hubTabCount >= 0) {
+        hubTabCount = std::min(hubTabCount, 64);
+        for (int i = 0; i < hubTabCount; ++i) {
+            HubTab tab;
+            tab.name = text((L"HubTabName" + std::to_wstring(i)).c_str());
+            if (tab.name.empty()) tab.name = L"标签 " + std::to_wstring(i + 1);
+            std::wstring list = text((L"HubTabItems" + std::to_wstring(i)).c_str());
+            for (size_t start = 0; start < list.size();) {
+                size_t end = list.find(L'|', start);
+                if (end == std::wstring::npos) end = list.size();
+                std::wstring path = list.substr(start, end - start);
+                if (!path.empty() && std::find(tab.items.begin(), tab.items.end(), path) == tab.items.end())
+                    tab.items.push_back(path);
+                start = end + 1;
+            }
+            g_settings.hubTabs.push_back(std::move(tab));
+        }
+    } else {
+        // 旧版本的收纳集没有标签：都放进一个“默认”标签
+        std::wstring list = text(L"HubShortcuts");
+        HubTab tab;
+        tab.name = L"默认";
+        for (size_t start = 0; start < list.size();) {
+            size_t end = list.find(L'|', start);
+            if (end == std::wstring::npos) end = list.size();
+            std::wstring path = list.substr(start, end - start);
+            if (!path.empty() && std::find(tab.items.begin(), tab.items.end(), path) == tab.items.end())
+                tab.items.push_back(path);
+            start = end + 1;
+        }
+        if (!tab.items.empty()) g_settings.hubTabs.push_back(std::move(tab));
+    }
     int* bottomOrder = g_settings.modules[kSideBottom].order;
     ParseModuleOrder(text(L"ModuleOrder"), bottomOrder);
     std::wstring sideOrder = text(SideKey(L"ModuleOrder").c_str());
@@ -917,6 +985,30 @@ void SaveSettings() {
     WritePrivateProfileStringW(L"General", L"LongPressPopup", g_settings.longPressPopup ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"LongPressMs", std::to_wstring(g_settings.longPressMs).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"ShowPinnedApps", g_settings.showPinnedApps ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"HubEnabled", g_settings.hubEnabled ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"HubHoldMs", std::to_wstring(g_settings.hubHoldMs).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"General", L"HubX", std::to_wstring(g_settings.hubPosX).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"General", L"HubY", std::to_wstring(g_settings.hubPosY).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"General", L"PinnedSource", std::to_wstring(g_settings.pinnedSource).c_str(), f.c_str());
+    std::wstring shortcuts;
+    for (const std::wstring& path : g_settings.shortcuts) shortcuts += (shortcuts.empty() ? L"" : L"|") + path;
+    WritePrivateProfileStringW(L"General", L"Shortcuts", shortcuts.c_str(), f.c_str());
+    // 收纳集的标签：每个标签一行名字和一条项目列表
+    WritePrivateProfileStringW(L"General", L"HubTabCount", std::to_wstring(g_settings.hubTabs.size()).c_str(), f.c_str());
+    for (size_t i = 0; i < g_settings.hubTabs.size(); ++i) {
+        const HubTab& tab = g_settings.hubTabs[i];
+        std::wstring items;
+        for (const std::wstring& path : tab.items) items += (items.empty() ? L"" : L"|") + path;
+        std::wstring suffix = std::to_wstring(i);
+        WritePrivateProfileStringW(L"General", (L"HubTabName" + suffix).c_str(), tab.name.c_str(), f.c_str());
+        WritePrivateProfileStringW(L"General", (L"HubTabItems" + suffix).c_str(), items.c_str(), f.c_str());
+    }
+    for (size_t i = g_settings.hubTabs.size(); i < 64; ++i) {  // 删掉标签以后多出来的旧键
+        std::wstring suffix = std::to_wstring(i);
+        WritePrivateProfileStringW(L"General", (L"HubTabName" + suffix).c_str(), nullptr, f.c_str());
+        WritePrivateProfileStringW(L"General", (L"HubTabItems" + suffix).c_str(), nullptr, f.c_str());
+    }
+    WritePrivateProfileStringW(L"General", L"HubShortcuts", nullptr, f.c_str());  // 旧版本的键，已经并进标签了
     for (const ModuleKey& k : kModuleSetKeys)
         WritePrivateProfileStringW(L"General", k.key, g_settings.modules[kSideBottom].*k.item ? L"1" : L"0", f.c_str());
     for (const AppModuleKey& k : kAppModuleKeys)
@@ -940,6 +1032,10 @@ void SaveSettings() {
     WritePrivateProfileStringW(L"General", L"AccentColor", ColorText(g_settings.accentColor).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"FlashAlert", g_settings.flashAlert ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"EdgePopup", g_settings.edgePopup ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"ShowMode", std::to_wstring(g_settings.showMode).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"General", L"EdgePopupDwellMs", std::to_wstring(g_settings.edgePopupDwellMs).c_str(),
+                               f.c_str());
+    WritePrivateProfileStringW(L"General", L"EdgePopupPx", std::to_wstring(g_settings.edgePopupPx).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"TrayStyle", std::to_wstring(g_settings.trayStyle).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"PopupScale", std::to_wstring(g_settings.popupScale).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"PopupEdge", std::to_wstring(g_settings.popupEdge).c_str(), f.c_str());
@@ -1191,7 +1287,8 @@ void ApplySettings() {
     }
     // 关着“最大化或全屏时隐藏任务栏”时，名单里有程序也要看着前台（只给名单里的程序藏任务栏）；一直隐藏任务栏时总要开着
     Fullscreen_SetEnabled(g_settings.autoHideOnFullscreen || !g_settings.includeApps.empty() || g_settings.alwaysHideTaskbar);
-    Hook_Configure(g_settings.longPressPopup, g_settings.longPressMs);
+    Hook_Configure(g_settings.longPressPopup, g_settings.longPressMs, g_settings.hubEnabled, g_settings.hubHoldMs);
+    Hub_Configure();
     Update_Configure();
     FloatWindows_Configure(g_settings.keepFloatsOnTop, g_settings.pinTopmost);
     Hotkeys_Apply();
@@ -1275,6 +1372,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Elevation_Init();
 
     Popup_Init();
+    Hub_Init();
     ApplySettings();
     if (g_settings.debugLog) Fullscreen_LogState();
     if (!Hook_Install())
@@ -1294,6 +1392,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Elevation_Shutdown();
     Update_Stop();
     Popup_Destroy();
+    Hub_Destroy();
     Apps_Stop();
     Volume_Release();
     Windows_ClearCache();

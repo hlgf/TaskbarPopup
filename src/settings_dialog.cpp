@@ -7,7 +7,10 @@
 #include "version.h"
 
 #include <cmath>
+#include <map>
 #include <memory>
+
+#include <tlhelp32.h>
 
 using namespace Gdiplus;
 
@@ -43,17 +46,17 @@ constexpr float kChipH = 28;
 
 // 分类：左边导航一项一页
 enum Page {
-    kPageTaskbar, kPageMini, kPageControls, kPageSize, kPageScreens, kPageLook, kPagePresets, kPageHotkeys, kPageStartup,
-    kPageCount
+    kPageTaskbar, kPageMini, kPageHub, kPageControls, kPageSize, kPageScreens, kPageLook, kPagePresets, kPageHotkeys,
+    kPageStartup, kPageCount
 };
-const wchar_t* const kPageNames[kPageCount] = {L"任务栏", L"迷你任务栏", L"状态和控制", L"大小和位置", L"多屏幕",
-                                               L"外观",   L"方案和备份", L"快捷键",     L"启动和更新"};
+const wchar_t* const kPageNames[kPageCount] = {L"任务栏", L"迷你任务栏", L"收纳集", L"状态和控制", L"大小和位置",
+                                               L"多屏幕", L"外观",       L"方案和备份", L"快捷键",   L"启动和更新"};
 
 // 开关
 enum Toggle { kAutoHide, kKeepFloats, kPinTopmost, kLongPress, kPinned, kVolume, kRadios, kTray, kAutoStart, kUpdates, kPerScreen,
              kAlwaysHide, kFlashAlert, kEdgePopup, kMedia, kIme, kBattery, kClock, kClockSeconds, kClockWeekday, kClockDate,
              kShowTitle, kKeepOtherBars, kMarkScreens, kBrightAll, kBright, kVolumeCapsule, kBrightCapsule, kShowStart,
-             kShowWindows, kToggleCount };
+             kShowWindows, kHub, kToggleCount };
 struct ToggleText {
     const wchar_t* label;
     const wchar_t* sub;  // 可以为空
@@ -63,7 +66,7 @@ const ToggleText kToggleText[kToggleCount] = {
     {L"点全屏窗口时小窗口留在上面", L"双击小窗口或按快捷键固定它，最小化就取消"},
     {L"固定的小窗口在所有窗口上面", nullptr},
     {L"长按 Win 键弹出迷你任务栏", L"左键单击托盘图标也能弹出"},
-    {L"显示固定在任务栏的应用", nullptr},
+    {L"显示快捷方式", L"系统任务栏固定应用或自定义快捷方式"},
     {L"显示音量调节", nullptr},
     {L"显示 Wi-Fi 和蓝牙开关", L"右键按钮弹出网络、蓝牙列表"},
     {L"显示托盘里隐藏的图标", L"左键、右键和在系统托盘里点一样"},
@@ -72,7 +75,7 @@ const ToggleText kToggleText[kToggleCount] = {
     {L"每块屏幕分别设置位置和对齐", L"改的是设置窗口所在的那块屏幕"},
     {L"一直隐藏任务栏", L"没有窗口最大化时也藏着，鼠标碰到屏幕边上也不弹出"},
     {L"任务栏藏着时提醒新消息", L"程序闪烁时屏幕边亮起，迷你任务栏里的图标也变色"},
-    {L"鼠标停在屏幕边上时弹出", L"任务栏藏着时，鼠标在迷你任务栏那条边上停一下"},
+    {L"鼠标停在屏幕边上时弹出", L"鼠标在迷你任务栏那条屏幕边上停一下就弹出（那条边被系统任务栏占着时不弹）"},
     {L"显示正在播放的媒体", L"点封面弹出切歌和暂停"},
     {L"显示输入法中英文", L"点一下切换中英文"},
     {L"显示电量", L"没有电池时不显示"},
@@ -89,13 +92,15 @@ const ToggleText kToggleText[kToggleCount] = {
     {L"胶囊", nullptr},
     {L"显示开始按钮", nullptr},  // 这两项只在底部和侧边一起、又是自由布局时有（可以放到另一条上）
     {L"显示窗口", nullptr},
+    {L"长按 Ctrl+Win 键弹出收纳集", L"点下面的「打开」在面板里添加标签和项目"},
 };
 
 // 滑块
 // 快捷键的长按时长：kPopupHoldMs + HotkeyId
 enum SliderId {
-    kLongPressMs, kRadius, kPopupHoldMs, kPinHoldMs, kMoveHoldMs, kNextHoldMs, kBottomHoldMs, kSideHoldMs,
-    kLeftHoldMs, kRightHoldMs, kSettingsHoldMs, kGlassAlpha, kIconSize, kIconGap, kRadiusLeft, kRadiusRight, kSliderCount
+    kLongPressMs, kRadius, kHubHoldMs, kPopupHoldMs, kPinHoldMs, kMoveHoldMs, kNextHoldMs, kBottomHoldMs, kSideHoldMs,
+    kLeftHoldMs, kRightHoldMs, kSettingsHoldMs, kShowShortcutsHoldMs, kShowModeHoldMs, kGlassAlpha, kIconSize, kIconGap,
+    kRadiusLeft, kRadiusRight, kEdgeDwellMs, kEdgePx, kSliderCount
 };
 static_assert(kPopupHoldMs + kHotkeyCount == kGlassAlpha, "每个快捷键一个长按时长");
 struct SliderSpec {
@@ -105,6 +110,9 @@ struct SliderSpec {
 const SliderSpec kSliderSpec[kSliderCount] = {
     {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
     {L"圆角", 0, kMaxPopupRadius, 2},
+    {L"长按时长", kMinHubHoldMs, kMaxHubHoldMs, 100},
+    {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
+    {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
     {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
     {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
     {L"长按时长", kMinLongPressMs, kMaxLongPressMs, 100},
@@ -119,12 +127,14 @@ const SliderSpec kSliderSpec[kSliderCount] = {
     {L"图标间距", 0, kMaxIconGap, 1},
     {L"左侧圆角", 0, kMaxPopupRadius, 2},
     {L"右侧圆角", 0, kMaxPopupRadius, 2},
+    {L"停留多久弹出", kMinEdgeDwellMs, kMaxEdgeDwellMs, 50},
+    {L"距边缘多远", kMinEdgePopupPx, kMaxEdgePopupPx, 1},
 };
 
 // 几选一（分段按钮）
 enum SegId {
     kSegStyle, kSegTheme, kSegTray, kSegAlign, kSegEdge, kSegLang, kSegMonitor, kSegTint, kSegAccent, kSegSide, kSegWindows,
-    kSegAlignLeft, kSegAlignRight, kSegCount
+    kSegPinnedSource, kSegAlignLeft, kSegAlignRight, kSegShowMode, kSegCount
 };
 struct SegSpec {
     const wchar_t* label;
@@ -142,8 +152,10 @@ const SegSpec kSegSpec[kSegCount] = {
     {L"强调色", {L"跟随系统", L"自定义"}},
     {L"设置哪一条", {L"底部", L"左侧", L"右侧"}},  // 下标是 ModuleSide
     {L"显示的窗口", {L"跟随系统", L"所有屏幕", L"这块屏幕"}},  // 下标是 PopupWindows
+    {L"来源", {L"系统任务栏固定应用", L"自定义快捷方式"}},       // 下标是 PinnedSource
     {L"左侧对齐", {L"居中", L"自定义"}},
     {L"右侧对齐", {L"居中", L"自定义"}},
+    {L"显示方式", {L"长显", L"弹出"}},  // 下标是 MiniShowMode
 };
 constexpr int kSegStride = 8;  // 分段按钮的 Item::index = 第几组 * kSegStride + 第几项
 
@@ -158,13 +170,16 @@ const ToggleText kHotkeyText[kHotkeyCount] = {
     {L"弹出左侧迷你任务栏", L"只切换左侧"},
     {L"弹出右侧迷你任务栏", L"只切换右侧"},
     {L"打开设置", nullptr},
+    {L"显示 / 不显示快捷方式", L"和「迷你任务栏」→「显示」里的开关一样"},
+    {L"切换显示方式", L"在长显和弹出之间切换"},
 };
 const wchar_t* const kHotkeyModes[2] = {L"单按", L"长按"};  // 快捷键的 kHotkeyMode：Item::index = 第几个 * kSegStride + 这个下标
 
 // 能点的东西
 enum Kind {
-    kNoItem, kToggleRow, kSliderRow, kSegment, kHotkeyRow, kHotkeyClear, kHotkeyMode, kCheckNow, kChip, kAddChip, kClose,
-    kNav, kSwatch, kPreset, kAddPreset, kFile, kToggleChip, kScreenChip, kEditMini
+    kNoItem, kToggleRow, kSliderRow, kSegment, kHotkeyRow, kHotkeyClear, kHotkeyMode, kCheckNow, kChip, kAddChip,
+    kShortcutChip, kAddShortcut, kHubTag, kOpenHub, kClose, kNav, kSwatch, kPreset, kAddPreset, kFile, kToggleChip,
+    kScreenChip, kEditMini
 };
 struct Item {
     Kind kind = kNoItem;
@@ -189,6 +204,7 @@ struct Values {
     std::vector<std::wstring> exclude;  // 最大化时不隐藏任务栏的程序
     std::vector<std::wstring> include;  // 最大化时隐藏任务栏的程序（关着“最大化或全屏时隐藏任务栏”时用）
     std::vector<std::wstring> noHide;   // 不隐藏任务栏的屏幕（MonitorKey）
+    std::vector<std::wstring> shortcuts;  // 自定义快捷方式的完整路径，按显示顺序
 };
 Values s_v, s_initial;
 
@@ -374,8 +390,16 @@ const Palette& Colors() {
 }
 
 bool HotkeyEnabled(int which) { return which != kHotkeyPin || s_v.on[kKeepFloats]; }  // 固定了也要它开着才有用
+// 显示方式设成长显时迷你任务栏一直开着，“弹出”里那些都用不上
+bool PopupGroupEnabled() { return s_v.seg[kSegShowMode] != kShowAlways; }
+bool ToggleEnabled(int which) {
+    if (which == kLongPress || which == kEdgePopup) return PopupGroupEnabled();
+    return true;
+}
 bool SliderEnabled(int which) {
-    if (which == kLongPressMs) return s_v.on[kLongPress];
+    if (which == kLongPressMs) return s_v.on[kLongPress] && PopupGroupEnabled();
+    if (which == kHubHoldMs) return s_v.on[kHub];
+    if (which == kEdgeDwellMs || which == kEdgePx) return s_v.on[kEdgePopup] && PopupGroupEnabled();
     if (which >= kPopupHoldMs && which < kPopupHoldMs + kHotkeyCount) return HotkeyEnabled(which - kPopupHoldMs);
     return true;
 }
@@ -383,7 +407,7 @@ bool SliderEnabled(int which) {
 std::wstring SliderText(int which) {
     wchar_t text[32];
     if (which == kGlassAlpha || which == kIconSize) swprintf(text, 32, L"%d%%", s_v.slider[which]);
-    else if (which == kRadius || which == kRadiusLeft || which == kRadiusRight || which == kIconGap)
+    else if (which == kRadius || which == kRadiusLeft || which == kRadiusRight || which == kIconGap || which == kEdgePx)
         swprintf(text, 32, Tr(L"%d 像素"), s_v.slider[which]);
     else swprintf(text, 32, Tr(L"%d 毫秒"), s_v.slider[which]);
     return text;
@@ -554,12 +578,86 @@ struct ChipFlow {
     float Bottom() const { return cy + Px(kChipH) + Px(8); }
 };
 
+// 名单里存的是小写文件名（如 msedge.exe），这里找回完整路径再取图标
+std::wstring ResolveProgramPath(const std::wstring& name) {
+    if (name.empty()) return {};
+    if (name.find(L'\\') != std::wstring::npos || name.find(L':') != std::wstring::npos) return name;
+    wchar_t found[MAX_PATH] = {};
+    if (SearchPathW(nullptr, name.c_str(), nullptr, MAX_PATH, found, nullptr)) return found;
+    // App Paths：Edge、Office 等多数程序在这里登记了完整路径
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        HKEY key;
+        std::wstring sub = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + name;
+        if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+        wchar_t value[MAX_PATH] = {};
+        DWORD size = sizeof(value), type = 0;
+        LONG ok = RegQueryValueExW(key, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(value), &size);
+        RegCloseKey(key);
+        if (ok != ERROR_SUCCESS || type != REG_SZ || !value[0]) continue;
+        std::wstring path = value;
+        if (path.front() == L'"') {
+            size_t end = path.find(L'"', 1);
+            path = path.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1);
+        }
+        return path;
+    }
+    // 正在运行的程序：按进程名找到它的 exe 路径
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry = {};
+        entry.dwSize = sizeof(entry);
+        for (BOOL ok = Process32FirstW(snap, &entry); ok; ok = Process32NextW(snap, &entry)) {
+            if (_wcsicmp(entry.szExeFile, name.c_str()) != 0) continue;
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+            if (!proc) continue;
+            wchar_t path[MAX_PATH] = {};
+            DWORD length = MAX_PATH;
+            bool got = QueryFullProcessImageNameW(proc, 0, path, &length) != FALSE;
+            CloseHandle(proc);
+            if (got) {
+                CloseHandle(snap);
+                return path;
+            }
+        }
+        CloseHandle(snap);
+    }
+    return {};
+}
+
+// 胶囊图标缓存：名单里只有文件名，解析一次就够了
+std::map<std::wstring, std::shared_ptr<Bitmap>> s_chipIcons;
+
+int ChipIconPx() { return static_cast<int>(std::lround(Px(kChipH))); }
+
+std::shared_ptr<Bitmap> ChipIconForName(const std::wstring& name) {
+    std::wstring key = L"n|" + name + L"|" + std::to_wstring(ChipIconPx());
+    auto it = s_chipIcons.find(key);
+    if (it != s_chipIcons.end()) return it->second;
+    std::wstring path = ResolveProgramPath(name);
+    std::shared_ptr<Bitmap> icon = path.empty() ? nullptr : ShellItemIcon(path, ChipIconPx());
+    if (icon) s_chipIcons[key] = icon;
+    return icon;
+}
+
+std::shared_ptr<Bitmap> ChipIconForPath(const std::wstring& path) {
+    std::wstring key = L"p|" + path + L"|" + std::to_wstring(ChipIconPx());
+    auto it = s_chipIcons.find(key);
+    if (it != s_chipIcons.end()) return it->second;
+    std::shared_ptr<Bitmap> icon = ShellItemIcon(path, ChipIconPx());
+    if (icon) s_chipIcons[key] = icon;
+    return icon;
+}
+
+float ChipWidth(const std::wstring& label, bool icon) {
+    return MeasureWidth(label, Px(12.5f)) + (icon ? Px(kChipH) + Px(6) : Px(12)) + Px(6 + 14);
+}
+
 // 名单：每个程序一个小胶囊（点一下去掉），最后是“添加程序”
 float ChipsRow(float x, float y, float w) {
     ChipFlow flow(x, y, w);
     const std::vector<std::wstring>& apps = ShownApps();
     for (size_t i = 0; i < apps.size(); ++i) {
-        float chipW = MeasureWidth(apps[i], Px(12.5f)) + Px(12 + 6 + 14);
+        float chipW = ChipWidth(apps[i], ChipIconForName(apps[i]) != nullptr);
         s_items.push_back({kChip, static_cast<int>(i), flow.Place(chipW)});
     }
     s_items.push_back({kAddChip, 0, flow.Place(MeasureWidth(Tr(L"＋ 添加程序"), Px(12.5f)) + Px(24))});
@@ -567,6 +665,46 @@ float ChipsRow(float x, float y, float w) {
     s_texts.push_back({Tr(L"也可以在迷你任务栏里右键运行中的程序来添加或去掉"),
                        RectF(x + Px(kRowPad), bottom, w - 2 * Px(kRowPad), Px(32)), 1});
     return bottom + Px(36) - y;
+}
+
+std::wstring ShortcutName(const std::wstring& path) {
+    // 外壳项（回收站、网络）要问外壳要名字，普通快捷方式用文件名去掉扩展名
+    return ShortcutDisplayName(path);
+}
+
+// 自定义快捷方式：每个快捷方式一个小胶囊（点一下去掉），最后是“添加快捷方式”
+float ShortcutsRow(float x, float y, float w) {
+    ChipFlow flow(x, y, w);
+    for (size_t i = 0; i < s_v.shortcuts.size(); ++i) {
+        float chipW = ChipWidth(ShortcutName(s_v.shortcuts[i]), ChipIconForPath(s_v.shortcuts[i]) != nullptr);
+        s_items.push_back({kShortcutChip, static_cast<int>(i), flow.Place(chipW)});
+    }
+    s_items.push_back({kAddShortcut, 0, flow.Place(MeasureWidth(Tr(L"＋ 添加快捷方式"), Px(12.5f)) + Px(24))});
+    float bottom = flow.Bottom();
+    s_texts.push_back({Tr(L"点击快捷方式可移除，顺序就是迷你任务栏里的顺序"),
+                       RectF(x + Px(kRowPad), bottom, w - 2 * Px(kRowPad), Px(32)), 1});
+    return bottom + Px(36) - y;
+}
+
+// 收纳集：只显示现在有哪些标签（管理都在弹出面板里做）
+float HubTagsRow(float x, float y, float w) {
+    if (g_settings.hubTabs.empty()) {
+        s_texts.push_back({Tr(L"还没有标签，点「打开」后在面板里添加"), RectF(x + Px(kRowPad), y + Px(6), w - 2 * Px(kRowPad), Px(32)), 1});
+        return Px(38);
+    }
+    ChipFlow flow(x, y, w);
+    for (size_t i = 0; i < g_settings.hubTabs.size(); ++i)
+        s_items.push_back({kHubTag, static_cast<int>(i), flow.Place(MeasureWidth(g_settings.hubTabs[i].name, Px(12.5f)) + Px(28))});
+    return flow.Bottom() - y;
+}
+
+// 打开收纳集面板，在面板里配置标签和项目
+float OpenHubRow(float x, float y, float w) {
+    float pad = Px(kRowPad), bh = Px(28);
+    float bw = MeasureWidth(Tr(L"打开"), Px(12.5f)) + Px(40);
+    s_items.push_back({kOpenHub, 0, RectF(x + w - pad - bw, y + Px(8), bw, bh)});
+    s_texts.push_back({Tr(L"在弹出的面板里管理标签和项目"), RectF(x + pad, y + Px(8), w - 2 * pad - bw - Px(8), Px(28)), 4});
+    return Px(46);
 }
 
 std::vector<int> s_presets;  // 存着的外观方案（编号）
@@ -678,8 +816,26 @@ float BuildPage(int page, float x, float y) {
             std::vector<RowFn> popup = {[](float x, float y, float w) { return ToggleRow(kLongPress, x, y, w); }};
             if (s_v.on[kLongPress]) popup.push_back([](float x, float y, float w) { return SliderRow(kLongPressMs, x, y, w); });
             popup.push_back([](float x, float y, float w) { return ToggleRow(kEdgePopup, x, y, w); });
+            // 这两项跟着上面的开关：没勾选时显示成禁用的样子
+            popup.push_back([](float x, float y, float w) { return SliderRow(kEdgeDwellMs, x, y, w); });
+            popup.push_back([](float x, float y, float w) { return SliderRow(kEdgePx, x, y, w); });
             y = AddGroup(x, y, L"弹出", popup);
-            return AddGroup(x, y, L"显示", {[](float x, float y, float w) { return ToggleRow(kPinned, x, y, w); }});
+            std::vector<RowFn> show = {[](float x, float y, float w) { return ToggleRow(kPinned, x, y, w); }};
+            if (s_v.on[kPinned]) {
+                // 显示方式：长显时“弹出”里那些设置都用不上，显示成禁用的样子
+                show.push_back([](float x, float y, float w) { return SegRow(kSegShowMode, x, y, w); });
+                show.push_back([](float x, float y, float w) { return SegRow(kSegPinnedSource, x, y, w); });
+                // 系统任务栏固定应用时下面留空，只有自定义快捷方式才显示列表
+                if (s_v.seg[kSegPinnedSource] == kPinnedSourceCustom) show.push_back(ShortcutsRow);
+            }
+            return AddGroup(x, y, L"显示", show);
+        }
+        case kPageHub: {
+            // 长按关着时收起长按时长
+            std::vector<RowFn> popup = {[](float x, float y, float w) { return ToggleRow(kHub, x, y, w); }};
+            if (s_v.on[kHub]) popup.push_back([](float x, float y, float w) { return SliderRow(kHubHoldMs, x, y, w); });
+            y = AddGroup(x, y, L"弹出", popup);
+            return AddGroup(x, y, L"项目", {HubTagsRow, OpenHubRow});
         }
         case kPageControls: {
             // 迷你任务栏在底部、侧边时各显示哪些：改的是现在的位置那一份，底部和侧边一起时先选改哪一条。
@@ -764,7 +920,9 @@ float BuildPage(int page, float x, float y) {
                              [](float x, float y, float w) { return HotkeyRow(kHotkeySide, x, y, w); },
                              [](float x, float y, float w) { return HotkeyRow(kHotkeyPin, x, y, w); },
                              [](float x, float y, float w) { return HotkeyRow(kHotkeyMove, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyNextScreen, x, y, w); }});
+                             [](float x, float y, float w) { return HotkeyRow(kHotkeyNextScreen, x, y, w); },
+                             [](float x, float y, float w) { return HotkeyRow(kHotkeyShowShortcuts, x, y, w); },
+                             [](float x, float y, float w) { return HotkeyRow(kHotkeyShowMode, x, y, w); }});
         default:
             return AddGroup(x, y, nullptr,
                             {[](float x, float y, float w) { return ToggleRow(kAutoStart, x, y, w); },
@@ -855,6 +1013,7 @@ const Item* FindItem(const Item& key) {
 
 bool Enabled(const Item& it) {
     if (it.kind == kSliderRow) return SliderEnabled(it.index);
+    if (it.kind == kToggleRow) return ToggleEnabled(it.index);
     if (it.kind == kHotkeyRow) return HotkeyEnabled(it.index);
     // 小叉：设了快捷键、没在录的时候才有
     if (it.kind == kHotkeyClear) return HotkeyEnabled(it.index) && s_v.hotkey[it.index] && s_capture != it.index;
@@ -931,6 +1090,9 @@ void DrawToggleRow(Graphics& g, const Item& it) {
     const Palette& pal = Colors();
     const ToggleText& t = kToggleText[it.index];
     const RectF& r = it.rect;
+    bool enabled = ToggleEnabled(it.index);
+    Color text = enabled ? pal.text : pal.subtle;
+    Color subtle = enabled ? pal.subtle : pal.separator;
     if (s_hover == it || s_press == it)
         FillRound(g, RectF(r.X + Px(4), r.Y + Px(3), r.Width - Px(8), r.Height - Px(6)), Px(9), pal.hover);
     float textW = r.Width - 2 * Px(kRowPad) - Px(50);
@@ -941,17 +1103,17 @@ void DrawToggleRow(Graphics& g, const Item& it) {
             textW = chip->rect.X - r.X - Px(kRowPad) - Px(6);
     if (t.sub) {
         float x = r.X + Px(kRowPad);
-        DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(x, r.Y + Px(8), textW, Px(20)), pal.text);
-        DrawText(g, Tr(t.sub), Px(11.5f), FontStyleRegular, RectF(x, r.Y + Px(29), textW, Px(17)), pal.subtle);
+        DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(x, r.Y + Px(8), textW, Px(20)), text);
+        DrawText(g, Tr(t.sub), Px(11.5f), FontStyleRegular, RectF(x, r.Y + Px(29), textW, Px(17)), subtle);
     } else {
-        DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(r.X + Px(kRowPad), r.Y, textW, r.Height), pal.text);
+        DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(r.X + Px(kRowPad), r.Y, textW, r.Height), text);
     }
 
     // 开关：和 Win11 一样，开着是强调色的槽、白色圆点在右边
     float k = s_knob[it.index];
     float tw = Px(40), th = Px(20);
     RectF track(r.X + r.Width - Px(kRowPad) - tw, r.Y + (r.Height - th) / 2, tw, th);
-    Color fill = Mix(pal.trackOff, pal.accent, k);
+    Color fill = Mix(pal.trackOff, enabled ? pal.accent : Mix(pal.accent, pal.trackOff, 0.65f), k);
     FillRound(g, track, th / 2, fill);
     if (k < 0.99f) StrokeRound(g, track, th / 2, Mix(pal.subtle, Color(0, 0, 0, 0), k), std::max(1.0f, Px(1)));
     float d = Px(14) + (s_hover == it ? Px(1) : 0);
@@ -1093,10 +1255,19 @@ void DrawChip(Graphics& g, const Item& it) {
     const Palette& pal = Colors();
     const RectF& r = it.rect;
     bool hot = s_hover == it || s_press == it;
-    if (it.kind == kAddChip || it.kind == kAddPreset) {
+    if (it.kind == kAddChip || it.kind == kAddPreset || it.kind == kAddShortcut) {
         FillRound(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button);
-        DrawText(g, Tr(it.kind == kAddChip ? L"＋ 添加程序" : L"＋ 存下现在的外观"), Px(12.5f), FontStyleRegular, r, pal.accent,
-                 StringAlignmentCenter);
+        const wchar_t* label = it.kind == kAddChip ? L"＋ 添加程序"
+                              : it.kind == kAddPreset ? L"＋ 存下现在的外观"
+                                                      : L"＋ 添加快捷方式";
+        DrawText(g, Tr(label), Px(12.5f), FontStyleRegular, r, pal.accent, StringAlignmentCenter);
+        return;
+    }
+    if (it.kind == kHubTag) {  // 收纳集的标签：只看不改，淡灰色胶囊
+        bool light = s_glass.Light();
+        FillRound(g, r, r.Height / 2, light ? Color(255, 232, 232, 234) : Color(255, 58, 58, 62));
+        if (it.index >= 0 && it.index < static_cast<int>(g_settings.hubTabs.size()))
+            DrawText(g, g_settings.hubTabs[it.index].name, Px(12.5f), FontStyleRegular, r, pal.text, StringAlignmentCenter);
         return;
     }
     if (it.kind == kPreset) {
@@ -1114,8 +1285,26 @@ void DrawChip(Graphics& g, const Item& it) {
         return;
     }
     DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
-    RectF textRect(r.X + Px(12), r.Y, r.Width - Px(12 + 6 + 14), r.Height);
-    DrawText(g, ShownApps()[it.index], Px(12.5f), FontStyleRegular, textRect, pal.text);
+    std::shared_ptr<Bitmap> icon = it.kind == kShortcutChip ? ChipIconForPath(s_v.shortcuts[it.index])
+                                                           : ChipIconForName(ShownApps()[it.index]);
+    float textLeft = r.X + Px(12);
+    if (icon) {
+        // 图标和胶囊一样高，左侧按胶囊的圆角裁一下。
+        // 胶囊是流式排出来的，位置可能带小数，图标画在整像素上才不会糊
+        GraphicsState state = g.Save();
+        GraphicsPath clip;
+        AddRoundRect(clip, r, r.Height / 2);
+        g.SetClip(&clip);
+        float side = std::floor(r.Height + 0.5f);
+        DrawIcon(g, icon.get(),
+                 RectF(std::floor(r.X + 0.5f), std::floor(r.Y + (r.Height - side) / 2 + 0.5f), side, side));
+        g.Restore(state);
+        textLeft = r.X + r.Height + Px(6);
+    }
+    float textRight = r.X + r.Width - Px(6 + 14);
+    RectF textRect(textLeft, r.Y, std::max(1.0f, textRight - textLeft), r.Height);
+    const std::wstring& label = it.kind == kShortcutChip ? ShortcutName(s_v.shortcuts[it.index]) : ShownApps()[it.index];
+    DrawText(g, label, Px(12.5f), FontStyleRegular, textRect, pal.text);
     // 右边的小叉：鼠标放上去时变成强调色
     float cx = r.X + r.Width - Px(13), cy = r.Y + r.Height / 2, a = Px(3.5f);
     Pen pen(hot ? pal.accent : pal.subtle, Px(1.4f));
@@ -1173,9 +1362,9 @@ void DrawButton(Graphics& g, const Item& it) {
         DrawText(g, Tr(L"立即检查"), Px(12.5f), FontStyleRegular, r, pal.accent, StringAlignmentCenter);
         return;
     }
-    // 导入、导出、编辑迷你任务栏
+    // 导入、导出、编辑迷你任务栏、打开收纳集
     DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
-    const wchar_t* label = it.kind == kEditMini ? L"编辑" : it.index ? L"导出…" : L"导入…";
+    const wchar_t* label = it.kind == kEditMini ? L"编辑" : it.kind == kOpenHub ? L"打开" : it.index ? L"导出…" : L"导入…";
     DrawText(g, Tr(label), Px(12.5f), FontStyleRegular, r, pal.text, StringAlignmentCenter);
 }
 
@@ -1218,6 +1407,9 @@ void DrawContent(Graphics& g) {
             case kHotkeyMode: DrawHotkeyMode(g, it); break;
             case kChip:
             case kAddChip:
+            case kShortcutChip:
+            case kAddShortcut:
+            case kHubTag:
             case kPreset:
             case kAddPreset:
             case kToggleChip:
@@ -1634,7 +1826,7 @@ void SetToggle(int which, bool on) {
     StartAnimation();
     // 跟着收起 / 放出来的行；“最大化或全屏时隐藏任务栏”换的是下面那个名单
     if (which == kAutoHide || which == kKeepFloats || which == kLongPress || which == kClock || which == kTray ||
-        which == kVolume || which == kBright)
+        which == kVolume || which == kBright || which == kHub)
         Relayout(true);
     // 显示哪些、时钟显示什么：弹出来看看
     if (which == kShowTitle || FindSideToggle(which) || which == kClockSeconds || which == kClockWeekday ||
@@ -1886,6 +2078,43 @@ void RemoveExclude(int index) {
     Relayout(true);
 }
 
+void AddShortcuts(const std::vector<std::wstring>& paths) {
+    bool added = false;
+    for (const std::wstring& path : paths) {
+        if (path.empty()) continue;
+        std::wstring key = ToLower(path);
+        bool exists = std::any_of(s_v.shortcuts.begin(), s_v.shortcuts.end(),
+                                  [&](const std::wstring& item) { return ToLower(item) == key; });
+        if (exists) continue;
+        s_v.shortcuts.push_back(path);
+        added = true;
+    }
+    if (added) {
+        Pinned_ClearCache();
+        Relayout(true);
+    }
+}
+
+void RemoveShortcut(int index) {
+    if (index < 0 || index >= static_cast<int>(s_v.shortcuts.size())) return;
+    s_v.shortcuts.erase(s_v.shortcuts.begin() + index);
+    s_hover = s_press = {};
+    // 焦点在被去掉的那个上：移到同一位置的下一个（没有了就落到“添加快捷方式”上）
+    if (s_focus.kind == kShortcutChip && s_focus.index >= static_cast<int>(s_v.shortcuts.size()))
+        s_focus = s_v.shortcuts.empty() ? Item{kAddShortcut, 0, {}}
+                                        : Item{kShortcutChip, static_cast<int>(s_v.shortcuts.size()) - 1, {}};
+    Pinned_ClearCache();
+    Relayout(true);
+}
+
+// 选一个或多个快捷方式 / 程序
+std::vector<std::wstring> BrowseShortcuts() { return Pinned_BrowseShortcuts(s_hwnd); }
+
+void AddShortcutsDialog() {
+    std::vector<std::wstring> paths = BrowseShortcuts();
+    if (!paths.empty() && s_hwnd) AddShortcuts(paths);
+}
+
 // 选一个 exe 文件
 std::wstring BrowseExe() {
     std::wstring result;
@@ -1988,6 +2217,7 @@ Values ValuesFromSettings() {
     v.on[kKeepFloats] = st.keepFloatsOnTop;
     v.on[kPinTopmost] = st.pinTopmost;
     v.on[kLongPress] = st.longPressPopup;
+    v.on[kHub] = st.hubEnabled;
     v.on[kPinned] = st.showPinnedApps;
     v.on[kFlashAlert] = st.flashAlert;
     v.on[kEdgePopup] = st.edgePopup;
@@ -2005,6 +2235,8 @@ Values ValuesFromSettings() {
     v.on[kMarkScreens] = st.markScreens;
     v.on[kBrightAll] = st.brightnessAllScreens;
     v.seg[kSegWindows] = st.popupWindows;
+    v.seg[kSegPinnedSource] = st.pinnedSource;
+    v.seg[kSegShowMode] = st.showMode == kShowAlways ? kShowAlways : kShowPopup;
     for (int side : {kSideLeft, kSideRight}) {
         const SideBarPlacement& bar = st.sideBar[side - kSideLeft];
         v.sideAlign[side - kSideLeft] = bar.align;
@@ -2012,6 +2244,9 @@ Values ValuesFromSettings() {
         v.slider[side == kSideLeft ? kRadiusLeft : kRadiusRight] = bar.radius;
     }
     v.slider[kLongPressMs] = st.longPressMs;
+    v.slider[kHubHoldMs] = st.hubHoldMs;
+    v.slider[kEdgeDwellMs] = st.edgePopupDwellMs;
+    v.slider[kEdgePx] = st.edgePopupPx;
     v.slider[kRadius] = st.popupRadius;
     v.slider[kGlassAlpha] = st.glassTransparency;
     v.slider[kIconSize] = st.iconSize;
@@ -2037,6 +2272,7 @@ Values ValuesFromSettings() {
     v.exclude = st.excludeApps;
     v.include = st.includeApps;
     v.noHide = st.noHideScreens;
+    v.shortcuts = st.shortcuts;
     return v;
 }
 
@@ -2084,6 +2320,7 @@ void Reload(ReloadMode mode) {
     Take(s_v.exclude, s_initial.exclude, fresh.exclude, all);
     Take(s_v.include, s_initial.include, fresh.include, all);
     Take(s_v.noHide, s_initial.noHide, fresh.noHide, all);
+    Take(s_v.shortcuts, s_initial.shortcuts, fresh.shortcuts, all);
     if (all) {
         EndCapture();
         for (auto& error : s_hotkeyError) error.clear();
@@ -2122,7 +2359,7 @@ bool Dirty() {
     return a.edge != b.edge || a.align != b.align || a.offset != b.offset || !(a.screens == b.screens) ||
            a.tint != b.tint || a.accent != b.accent || !std::equal(a.hotkey, a.hotkey + kHotkeyCount, b.hotkey) ||
            !std::equal(a.hold, a.hold + kHotkeyCount, b.hold) || a.exclude != b.exclude || a.include != b.include ||
-           a.noHide != b.noHide;
+           a.noHide != b.noHide || a.shortcuts != b.shortcuts;
 }
 
 // 改了什么过一小会儿就存下、生效；拖着滑块时等松开
@@ -2237,6 +2474,7 @@ bool Apply() {
     if (changed(kKeepFloats)) g_settings.keepFloatsOnTop = s_v.on[kKeepFloats];
     if (changed(kPinTopmost)) g_settings.pinTopmost = s_v.on[kPinTopmost];
     if (changed(kLongPress)) g_settings.longPressPopup = s_v.on[kLongPress];
+    if (changed(kHub)) g_settings.hubEnabled = s_v.on[kHub];
     if (changed(kPinned)) g_settings.showPinnedApps = s_v.on[kPinned];
     if (changed(kFlashAlert)) g_settings.flashAlert = s_v.on[kFlashAlert];
     if (changed(kEdgePopup)) g_settings.edgePopup = s_v.on[kEdgePopup];
@@ -2250,6 +2488,10 @@ bool Apply() {
     if (changed(kShowTitle)) g_settings.showTitle = s_v.on[kShowTitle];
     if (changed(kUpdates)) g_settings.checkUpdates = s_v.on[kUpdates];
     if (s_v.slider[kLongPressMs] != s_initial.slider[kLongPressMs]) g_settings.longPressMs = s_v.slider[kLongPressMs];
+    if (s_v.slider[kHubHoldMs] != s_initial.slider[kHubHoldMs]) g_settings.hubHoldMs = s_v.slider[kHubHoldMs];
+    if (s_v.slider[kEdgeDwellMs] != s_initial.slider[kEdgeDwellMs])
+        g_settings.edgePopupDwellMs = s_v.slider[kEdgeDwellMs];
+    if (s_v.slider[kEdgePx] != s_initial.slider[kEdgePx]) g_settings.edgePopupPx = s_v.slider[kEdgePx];
     if (s_v.slider[kRadius] != s_initial.slider[kRadius]) g_settings.popupRadius = s_v.slider[kRadius];
     for (int side : {kSideLeft, kSideRight}) {
         int radiusSlider = side == kSideLeft ? kRadiusLeft : kRadiusRight;
@@ -2283,6 +2525,13 @@ bool Apply() {
     if (changed(kMarkScreens)) g_settings.markScreens = s_v.on[kMarkScreens];
     if (changed(kBrightAll)) g_settings.brightnessAllScreens = s_v.on[kBrightAll];
     if (s_v.seg[kSegWindows] != s_initial.seg[kSegWindows]) g_settings.popupWindows = s_v.seg[kSegWindows];
+    if (s_v.seg[kSegPinnedSource] != s_initial.seg[kSegPinnedSource]) {
+        g_settings.pinnedSource = s_v.seg[kSegPinnedSource] == kPinnedSourceCustom ? kPinnedSourceCustom : kPinnedSourceSystem;
+        Pinned_ClearCache();
+        Popup_Refresh();
+    }
+    if (s_v.seg[kSegShowMode] != s_initial.seg[kSegShowMode])
+        g_settings.showMode = s_v.seg[kSegShowMode] == kShowAlways ? kShowAlways : kShowPopup;
     for (const ScreenPlace& p : s_v.screens) {  // 只改动过的屏幕
         ScreenPlace* before = FindScreenPlace(s_initial.screens, p.key);
         if (before && *before == p) continue;
@@ -2309,6 +2558,13 @@ bool Apply() {
     merge(s_initial.exclude, s_v.exclude, g_settings.excludeApps);
     merge(s_initial.include, s_v.include, g_settings.includeApps);
     merge(s_initial.noHide, s_v.noHide, g_settings.noHideScreens);
+
+    // 快捷方式按显示顺序整体替换；改了以后清掉图标和列表缓存
+    if (s_v.shortcuts != s_initial.shortcuts) {
+        g_settings.shortcuts = s_v.shortcuts;
+        Pinned_ClearCache();
+        Popup_Refresh();
+    }
 
     int edge;
     PopupPlaceFor(s_screen, edge, align, offset);
@@ -2362,8 +2618,8 @@ void Activate(const Item& it) {
             }
             // 竖排时收起对齐那一行；Win11 原版时收起透明度；换语言字的宽度变了；自定义颜色时多一个色块
             if (group == kSegEdge || group == kSegStyle || group == kSegLang || group == kSegTint || group == kSegAccent ||
-                group == kSegAlign || group == kSegSide || group == kSegWindows ||
-                group == kSegAlignLeft || group == kSegAlignRight)
+                group == kSegAlign || group == kSegSide || group == kSegWindows || group == kSegPinnedSource ||
+                group == kSegAlignLeft || group == kSegAlignRight || group == kSegShowMode)
                 Relayout(true);
             if (group == kSegEdge || group == kSegAlign || group == kSegStyle || group == kSegTheme || group == kSegTint ||
                 group == kSegAccent || group == kSegSide || group == kSegTray ||
@@ -2393,6 +2649,12 @@ void Activate(const Item& it) {
             return;
         case kNav: SetPage(it.index); return;
         case kChip: RemoveExclude(it.index); return;
+        case kShortcutChip: RemoveShortcut(it.index); return;
+        case kAddShortcut: AddShortcutsDialog(); return;
+        case kOpenHub:
+            SaveNow();
+            Hub_Show();
+            return;
         case kScreenChip: {
             const std::wstring& key = s_screenChips[it.index].first;
             if (key.empty()) break;  // 认不出这块屏幕
@@ -2411,7 +2673,7 @@ void Activate(const Item& it) {
 std::vector<Item> FocusOrder() {
     std::vector<Item> list;
     for (const Item& it : s_items)
-        if (it.kind != kClose && it.kind != kHotkeyClear && Enabled(it)) list.push_back(it);
+        if (it.kind != kClose && it.kind != kHotkeyClear && it.kind != kHubTag && Enabled(it)) list.push_back(it);
     // “立即检查”排在“自动检查更新”后面
     auto check = std::find_if(list.begin(), list.end(), [](const Item& i) { return i.kind == kCheckNow; });
     auto isUpdates = [](const Item& i) { return i.kind == kToggleRow && i.index == kUpdates; };
@@ -2458,6 +2720,7 @@ void OnKey(WPARAM vk) {
         case VK_DELETE:
         case VK_BACK:
             if (f && f->kind == kChip) RemoveExclude(f->index);
+            if (f && f->kind == kShortcutChip) RemoveShortcut(f->index);
             if (f && f->kind == kHotkeyRow && s_v.hotkey[f->index]) {
                 SetHotkey(f->index, 0);
                 Render();

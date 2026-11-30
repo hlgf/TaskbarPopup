@@ -370,6 +370,8 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
         app.name = FirstLine(tip);
         if (app.name.empty()) app.name = FileName(app.exe);
         if (!seen.insert(Lower(app.exe) + L"|" + app.name).second) continue;
+        app.toolbarItem = static_cast<int>(i);
+        app.notifyHwnd = data.hwnd;
         if (data.icon) app.icon = BitmapFromIcon(data.icon);  // 句柄归资源管理器，不能 DestroyIcon
         if (!app.icon) app.icon = ExeIcon(app.exe);
         if (app.icon) app.iconLarge = LargeFor(app.exe, app.icon.get());
@@ -379,6 +381,80 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
     if (remote) VirtualFreeEx(explorer, remote, 0, MEM_RELEASE);
     CloseHandle(explorer);
     return ok;
+}
+
+// ---- Win10：直接按工具栏里的按钮序号定位（名字可能是空的，图标也可能排到窗口外面） ----
+
+// 在资源管理器那边借一小块内存，读完就还
+struct ExplorerMem {
+    HANDLE process = nullptr;
+    BYTE* remote = nullptr;
+    ~ExplorerMem() {
+        if (remote) VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        if (process) CloseHandle(process);
+    }
+    bool Open(HWND toolbar, size_t bytes) {
+        DWORD pid = 0;
+        if (!toolbar || !GetWindowThreadProcessId(toolbar, &pid) || !pid) return false;
+        process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, FALSE, pid);
+        if (!process) return false;
+        remote = static_cast<BYTE*>(VirtualAllocEx(process, nullptr, static_cast<SIZE_T>(bytes),
+                                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        return remote != nullptr;
+    }
+};
+
+// 工具栏里第 index 个按钮的屏幕位置
+bool ToolbarItemRect(HWND toolbar, int index, RECT& out) {
+    if (!toolbar || index < 0) return false;
+    ExplorerMem mem;
+    if (!mem.Open(toolbar, sizeof(RECT))) return false;
+    DWORD_PTR got = 0;
+    if (!SendMessageTimeoutW(toolbar, TB_GETITEMRECT, static_cast<WPARAM>(index),
+                             reinterpret_cast<LPARAM>(mem.remote), SMTO_ABORTIFHUNG, 500, &got) ||
+        !got)
+        return false;
+    if (!ReadProcessMemory(mem.process, mem.remote, &out, sizeof(out), nullptr)) return false;
+    MapWindowPoints(toolbar, nullptr, reinterpret_cast<POINT*>(&out), 2);
+    return out.right > out.left && out.bottom > out.top;
+}
+
+// 工具栏里第 index 个按钮属于哪个窗口（列表读好以后图标可能被加减，点之前核对一下是不是同一个）
+bool ToolbarItemHwnd(HWND toolbar, int index, HWND& hwnd) {
+    if (!toolbar || index < 0) return false;
+    ExplorerMem mem;
+    if (!mem.Open(toolbar, sizeof(TBBUTTON) + sizeof(TrayButtonData))) return false;
+    DWORD_PTR got = 0;
+    if (!SendMessageTimeoutW(toolbar, TB_GETBUTTON, static_cast<WPARAM>(index),
+                             reinterpret_cast<LPARAM>(mem.remote), SMTO_ABORTIFHUNG, 500, &got) ||
+        !got)
+        return false;
+    TBBUTTON button = {};
+    if (!ReadProcessMemory(mem.process, mem.remote, &button, sizeof(button), nullptr) || !button.dwData) return false;
+    TrayButtonData data = {};
+    if (!ReadProcessMemory(mem.process, reinterpret_cast<const void*>(button.dwData), &data, sizeof(data), nullptr))
+        return false;
+    hwnd = data.hwnd;
+    return hwnd != nullptr;
+}
+
+// “隐藏的图标”的窗口只排了前几行，图标多的时候最后一排会排到窗口外面（被任务栏挡住）。
+// 点的时候窗口是透明的，直接往上加高到放得下所有按钮
+void GrowOverflowForToolbar(HWND overflow, HWND toolbar) {
+    RECT win{};
+    if (!overflow || !toolbar || !GetWindowRect(overflow, &win)) return;
+    DWORD_PTR count = 0;
+    if (!SendMessageTimeoutW(toolbar, TB_BUTTONCOUNT, 0, 0, SMTO_ABORTIFHUNG, 500, &count) || count == 0 ||
+        count > 64)
+        return;
+    RECT last{};
+    if (!ToolbarItemRect(toolbar, static_cast<int>(count) - 1, last)) return;
+    if (last.bottom <= win.bottom) return;
+    int height = (win.bottom - win.top) + (last.bottom - win.bottom);
+    if (height > 1000) return;
+    SetWindowPos(overflow, nullptr, win.left, win.bottom - height, win.right - win.left, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    Sleep(60);
 }
 
 std::vector<TrayApp> Load() {
@@ -619,12 +695,21 @@ bool SendClick(POINT at, bool right, const POINT* returnTo) {
     INPUT in[4] = {atIcon, atIcon, atIcon};
     in[1].mi.dwFlags |= right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
     in[2].mi.dwFlags |= right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
-    // 同一批输入里右键并回到原位，不在系统托盘停留等待菜单。
+    // 右键不要把鼠标在同一批里移回去：有的程序（安全中心这类自己画面板的）弹菜单时看鼠标在哪，
+    // 鼠标已经跳回迷你任务栏就不弹/立刻收起。回原位由 ClickAt 等菜单出来以后再做。
+    // 按下和抬起之间也留一点间隔，和真人点击一致
     UINT count = 3;
-    if (returnTo) in[count++] = move(*returnTo);
-    UINT sent = SendInput(count, in, sizeof(INPUT));
-    if (sent >= 2 && sent < count) sent += SendInput(count - sent, in + sent, sizeof(INPUT));
-    if (returnTo && sent && sent < count && SendInput(1, in + count - 1, sizeof(INPUT)) != 1) {
+    if (returnTo && !right) in[count++] = move(*returnTo);
+    UINT sent = 0;
+    if (right) {
+        sent = SendInput(2, in, sizeof(INPUT));
+        Sleep(25);
+        if (sent == 2) sent += SendInput(1, in + 2, sizeof(INPUT));
+    } else {
+        sent = SendInput(count, in, sizeof(INPUT));
+        if (sent >= 2 && sent < count) sent += SendInput(count - sent, in + sent, sizeof(INPUT));
+    }
+    if (returnTo && !right && sent && sent < count && SendInput(1, in + count - 1, sizeof(INPUT)) != 1) {
         POINT now{};
         if (GetCursorPos(&now) && std::abs(now.x - at.x) <= 2 && std::abs(now.y - at.y) <= 2)
             SetCursorPos(returnTo->x, returnTo->y);
@@ -646,6 +731,20 @@ HWND OverflowWindow() {
 bool OverflowShowing() {
     HWND overflow = OverflowWindow();
     return overflow && IsWindowVisible(overflow);
+}
+
+// 右键托盘图标：直接把“隐藏的图标”窗口显示出来，不去碰系统任务栏。
+// 临时显示任务栏会让它抢前台、升上来又滑下去，菜单就时有时无、还有延迟
+bool ShowOverflowAlone(HWND overflow) {
+    if (!overflow || !IsWindow(overflow)) return false;
+    if (IsWindowVisible(overflow)) return true;
+    if (!ShowWindowAsync(overflow, SW_SHOWNOACTIVATE)) return false;
+    for (int i = 0; i < 40 && !IsWindowVisible(overflow); ++i) Sleep(5);
+    return IsWindowVisible(overflow) != FALSE;
+}
+
+void HideOverflowAlone(HWND overflow) {
+    if (overflow && IsWindow(overflow) && IsWindowVisible(overflow)) ShowWindowAsync(overflow, SW_HIDE);
 }
 
 // 有弹出菜单开着（系统画的菜单）
@@ -821,8 +920,13 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
     const ULONGLONG start = GetTickCount64();
     do {
         for (HWND menu : TrayMenus()) {
-            if (std::find(seen.begin(), seen.end(), menu) != seen.end() ||
-                !MenuAppearedNearClick(menu, trayPoint, job.anchor.at) || !MenuBelongsToApp(menu, exe)) continue;
+            if (std::find(seen.begin(), seen.end(), menu) != seen.end()) continue;
+            if (MenuBelongsToApp(menu, exe) && !MenuAppearedNearClick(menu, trayPoint, job.anchor.at)) {
+                // 程序自己弹了东西，只是不在点的位置 / 不是系统菜单（比如自己有面板）：点已经生效，别接着等了
+                Log(L"托盘：%ls 弹出了自己的窗口（%ls），不再等", name.c_str(), ClassOf(menu).c_str());
+                return;
+            }
+            if (!MenuAppearedNearClick(menu, trayPoint, job.anchor.at) || !MenuBelongsToApp(menu, exe)) continue;
             seen.push_back(menu);
             s_openMenu = menu;
             if (PlaceTrayMenu(menu, job.anchor)) {
@@ -830,6 +934,10 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
                 return;
             }
             Log(L"托盘：%ls 的菜单位置未确认（%ls）", name.c_str(), ClassOf(menu).c_str());
+        }
+        if (ForegroundIsApp(job.app.exe)) {  // 程序已经把前台拿走了：菜单（哪怕是它自己画的面板）应该出来了
+            Log(L"托盘：%ls 已经拿到前台，不等了", name.c_str());
+            return;
         }
         MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         MSG msg{};
@@ -851,14 +959,28 @@ bool ClickAt(const RECT& rect, const Job& job) {
         Log(L"托盘：读取不到光标坐标，无法右键 %ls", FileName(job.app.exe).c_str());
         return false;
     }
+    if (g_settings.debugLog) {  // 诊断：点下去的时候那个位置最上面是谁的窗口（本程序的置顶面板会不会挡住托盘）
+        HWND under = WindowFromPoint(target);
+        DWORD pid = 0;
+        if (under) GetWindowThreadProcessId(under, &pid);
+        Log(L"托盘：%ld,%ld 最上面是 %ls（%ls）", target.x, target.y,
+            under ? GetClassNameStr(under).c_str() : L"空的",
+            !under ? L"-" : pid == GetCurrentProcessId() ? L"本程序" : L"别的程序");
+    }
+    const ULONGLONG sendStart = GetTickCount64();
     bool clicked = SendClick(target, job.right, job.right ? &saved : nullptr);
+    Log(L"托盘：模拟%ls %ld,%ld 用了 %llu ms（%ls）", job.right ? L"右键" : L"左键", target.x, target.y,
+        GetTickCount64() - sendStart, clicked ? L"发成功" : L"没发成");
     if (clicked && placeMenu) {
         // 只移动这次点击后出现、属于该应用的菜单。
+        const ULONGLONG waitStart = GetTickCount64();
         WaitForTrayMenu(std::move(before), job, target);
+        Log(L"托盘：等菜单定位用了 %llu ms", GetTickCount64() - waitStart);
     }
     if (hook) UnhookWinEvent(hook);
-    if (!job.right && haveCursor) {
-        if (clicked) Sleep(150);
+    if (haveCursor) {
+        // 右键：等菜单/面板出来再把鼠标放回迷你任务栏（先跳走有的程序就不弹了）
+        if (clicked) Sleep(job.right ? 120 : 150);
         SetCursorPos(saved.x, saved.y);
     }
     if (!clicked) Log(L"托盘：无法模拟点击 %ls", FileName(job.app.exe).c_str());
@@ -877,7 +999,9 @@ void Names(const wchar_t* where, const std::vector<Button>& buttons) {
     std::wstring list;
     for (const Button& b : buttons) {
         if (!list.empty()) list += L" | ";
-        list += b.name + L"[" + b.cls + L"]" + (OnScreen(b.rect) ? L"" : L"(不在屏幕上)");
+        wchar_t at[64];
+        swprintf(at, 64, L"(%ld,%ld,%ld,%ld)", b.rect.left, b.rect.top, b.rect.right, b.rect.bottom);
+        list += b.name + L"[" + b.cls + L"]" + at + (OnScreen(b.rect) ? L"" : L"(不在屏幕上)");
     }
     Log(L"托盘：%ls里的按钮 %d 个：%ls", where, static_cast<int>(buttons.size()), list.c_str());
 }
@@ -892,6 +1016,8 @@ void Collapse(IUIAutomation* uia, HWND tray) {
 
 // 返回是否在系统托盘里点到图标或展开了隐藏的图标。
 bool RunJob(const Job& job) {
+    const ULONGLONG jobStart = GetTickCount64();
+    Log(L"托盘：开始%ls %ls", job.right ? L"右键" : L"左键", job.app.name.c_str());
     Ref<IUIAutomation> uia;
     if (FAILED(CoCreateInstance(kClsidUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIidUIAutomation,
                                 reinterpret_cast<void**>(&uia.p))) || !uia.p) {
@@ -900,12 +1026,27 @@ bool RunJob(const Job& job) {
         return false;
     }
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    std::vector<Button> onTaskbar = TaskbarButtons(uia.p, tray);
-    Names(L"任务栏", onTaskbar);
+    const bool legacy = LegacyTray();
+    // 右键：Win10 老式托盘的图标都在“隐藏的图标”里，直接把那个窗口显示出来就行，不临时显示系统任务栏
+    //（任务栏一升上来就抢前台，还会把刚弹出的菜单关掉，用户看到的就是“要点很多次才成功、有延迟”）
+    HWND overflow = legacy ? FindWindowW(L"NotifyIconOverflowWindow", nullptr) : OverflowWindow();
+    bool overflowAlone = job.right && !job.overflowOnly && legacy && overflow && !IsWindowVisible(overflow) &&
+                         ShowOverflowAlone(overflow);
+    std::vector<Button> onTaskbar;
+    if (!overflowAlone) {
+        onTaskbar = TaskbarButtons(uia.p, tray);
+        Names(L"任务栏", onTaskbar);
+    }
+    if (overflowAlone) {
+        RECT box{};
+        GetWindowRect(overflow, &box);
+        Log(L"托盘：直接显示了隐藏的图标（没碰系统任务栏），用了 %llu ms，窗口 (%ld,%ld)-(%ld,%ld)",
+            GetTickCount64() - jobStart, box.left, box.top, box.right, box.bottom);
+    }
 
     // Win10 的托盘是老式工具栏：“调用”它不一定会把点击转给程序，任务栏上同名的程序按钮也分不出来。
     // 列出来的本来就都在隐藏的图标里，直接展开它真点
-    if (!job.overflowOnly && !LegacyTray()) {
+    if (!job.overflowOnly && !legacy) {
         // 左键：直接“调用”按钮，什么都不用弹出来
         if (!job.right) {
             std::vector<Button> inOverflow = ButtonsIn(uia.p, OverflowWindow());
@@ -927,11 +1068,47 @@ bool RunJob(const Job& job) {
 
     // 展开“隐藏的图标”，在里面点。只是去点里面的一个图标（不是要看隐藏的图标）时先遮住：
     // 藏着的任务栏（临时显示、资源管理器展开时自己升上来都看不见）和隐藏的图标那个窗口
-    HWND overflow = OverflowWindow();
     bool veil = !job.overflowOnly;
     bool expanded = false;  // 隐藏的图标是这次展开的
-    if (veil && tray && !IsWindowVisible(tray)) Veil(tray);
-    if (!overflow || !IsWindowVisible(overflow)) {
+    if (veil && tray && !IsWindowVisible(tray) && !overflowAlone) Veil(tray);
+    if (overflowAlone) {
+        expanded = true;
+        Veil(overflow);  // 用户不用看见“隐藏的图标”弹出来，只要程序自己的菜单
+        // 迷你任务栏是置顶的：侧边那条正好会盖住屏幕右下角的“隐藏的图标”，模拟的点击就落到迷你任务栏上，
+        // 安全中心、有道词典这类程序根本收不到右键。把隐藏的图标抬到最上面（它是透明的，看不出来）
+        SetWindowPos(overflow, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // 真点“显示隐藏的图标”时它是前台；有的程序要前台才把自己的面板弹出来
+        SetForegroundWindow(overflow);
+        Sleep(40);
+        Log(L"托盘：隐藏的图标抬到最上面、设为前台（现在前台是 %ls）",
+            GetClassNameStr(GetForegroundWindow()).c_str());
+    }
+    // Win10：按读托盘列表时记下的按钮序号算位置。提示文字是空的时候也能点到，
+    // 图标排到窗口外面的先加高窗口再点（比列一遍 UIA 按钮再按名字找可靠）
+    if (overflowAlone && job.app.toolbarItem >= 0) {
+        HWND toolbar = FindWindowExW(overflow, nullptr, L"ToolbarWindow32", nullptr);
+        HWND owner = nullptr;
+        if (toolbar && ToolbarItemHwnd(toolbar, job.app.toolbarItem, owner) &&
+            (job.app.notifyHwnd == nullptr || owner == job.app.notifyHwnd)) {
+            GrowOverflowForToolbar(overflow, toolbar);
+            RECT item{};
+            if (ToolbarItemRect(toolbar, job.app.toolbarItem, item)) {
+                Log(L"托盘：按序号点隐藏的图标第 %d 个 (%ld,%ld)-(%ld,%ld)", job.app.toolbarItem,
+                    item.left, item.top, item.right, item.bottom);
+                const bool clicked = ClickAt(item, job);
+                HideOverflowAlone(overflow);
+                SetWindowPos(overflow, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                UnveilAll();
+                if (clicked) return true;
+            }
+        } else {
+            Log(L"托盘：隐藏的图标第 %d 个已经不是 %ls 了，改成按名字找", job.app.toolbarItem,
+                job.app.name.c_str());
+        }
+    }
+    if (!overflowAlone && (!overflow || !IsWindowVisible(overflow))) {
         if (veil) Veil(overflow);
         Button legacyChevron;
         const Button* chevron = FindChevron(uia.p, tray, onTaskbar, legacyChevron);
@@ -988,7 +1165,15 @@ bool RunJob(const Job& job) {
     }
     if (job.overflowOnly) return true;
     std::vector<Button> inOverflow = ButtonsIn(uia.p, overflow);
+    if (overflowAlone && inOverflow.empty()) {  // 窗口刚显示出来，按钮可能还差一会儿才报出来
+        for (int i = 0; i < 10 && inOverflow.empty(); ++i) {
+            Sleep(20);
+            Veil(overflow);
+            inOverflow = ButtonsIn(uia.p, overflow);
+        }
+    }
     Names(L"展开后隐藏的图标", inOverflow);
+    Log(L"托盘：列出隐藏的图标按钮用了 %llu ms", GetTickCount64() - jobStart);
     if (const Button* b = BestMatch(inOverflow, job.app, true)) {
         RECT r = b->rect;
         // 左键：展开以后按钮能“调用”了，先这样点，鼠标不用挪过去（Win10 的老式托盘“调用”不一定转给程序，照旧真点）
@@ -1001,12 +1186,28 @@ bool RunJob(const Job& job) {
         }
         Log(L"托盘：%ls隐藏图标里的 %ls（%ld,%ld - %ld,%ld）", job.right ? L"右键" : L"点", b->name.c_str(), r.left,
             r.top, r.right, r.bottom);
-        if (ClickAt(r, job)) return true;
+        const ULONGLONG clickStart = GetTickCount64();
+        const bool clicked = ClickAt(r, job);
+        Log(L"托盘：点击到菜单定位用了 %llu ms（%ls）", GetTickCount64() - clickStart, clicked ? L"点了" : L"没点成");
+        if (overflowAlone) {  // 菜单已经出来了：把“隐藏的图标”收起来，系统任务栏始终没露过
+            HideOverflowAlone(overflow);
+            SetWindowPos(overflow, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            UnveilAll();
+        }
+        if (clicked) return true;
     } else {
         Log(L"托盘：隐藏的图标里找不到 %ls", job.app.name.c_str());
     }
     // 这次展开的：趁还遮着收起来（ClickThread 等它收好再放回不透明），不然一放回就露出来
-    if (expanded) Collapse(uia.p, tray);
+    if (overflowAlone) {
+        HideOverflowAlone(overflow);
+        SetWindowPos(overflow, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        UnveilAll();
+    } else if (expanded) {
+        Collapse(uia.p, tray);
+    }
     LaunchOnClickFailure(job);
     return false;
 }

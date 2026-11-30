@@ -1,5 +1,5 @@
 // 迷你任务栏：液态玻璃质感的分层窗口，从屏幕底部中央弹上来。
-// 未打开的固定应用按任务栏顺序排在前面，所有已打开的窗口跟在后面。
+// 未打开的自定义快捷方式按设置里的顺序排在前面，所有已打开的窗口跟在后面。
 // 单击切换窗口（再点当前窗口则最小化）或启动应用，Shift+单击再开一个，中键关闭窗口，
 // 右键弹出和系统任务栏差不多的菜单（开始按钮上是 Win+X 菜单），方向键 + 回车选择，Esc 或点到别处收起。直接打字筛选窗口和应用（也搜开始菜单里的所有应用）。
 // 鼠标停在窗口图标上时在上方显示它的实时缩略图。
@@ -10,8 +10,8 @@
 // 任务栏藏着时短按 Win：迷你任务栏只留一行格子贴着屏幕底边弹上来，弹完再打开开始菜单，开始菜单关了一起收起。
 // 时钟前面还有正在播放的媒体（封面，点了弹出上一首 / 播放暂停 / 下一首）、输入法的中英文（点一下切换）和电量，
 // 都可以在设置里关掉。
-// 设置里打开“鼠标停在屏幕边上时弹出”时，任务栏藏着、鼠标在迷你任务栏那条边上停一下就弹出（不抢前台），
-// 没点过它、鼠标走开就收起。
+// 设置里打开“鼠标停在屏幕边上时弹出”时，鼠标在迷你任务栏那条屏幕边上停一下就弹出（那条边上没有系统任务栏挡着，
+// 不抢前台），没点过它、鼠标走开就收起。
 // 拖面板的边（不贴着屏幕的那几条）像拖窗口边框一样改变大小，双击边恢复原来的大小。
 // 材质有液态玻璃和 Win11 原版（平的亚克力，细边框，高亮块是平的，字更清楚），圆角大小在设置里调。
 #include "common.h"
@@ -58,8 +58,8 @@ constexpr UINT kTrayWatchMs = 100;
 constexpr DWORD kTrayIdleMs = 400;      // 点完以后等程序的菜单出来的时间
 constexpr DWORD kTrayBusyMaxMs = 5000;  // 在系统托盘里找、点最多等这么久
 constexpr UINT_PTR kTimerEdge = 9;      // 鼠标停在屏幕边上弹出：看鼠标在不在边上
-constexpr UINT kEdgeWatchMs = 80;
-constexpr DWORD kEdgeDwellMs = 350;     // 在边上停这么久才弹
+constexpr UINT kEdgeWatchMs = 80;       // 隔多久看一次（停留时间短的时候跟着变短，见 EdgeWatchMs）
+constexpr UINT kEdgeWatchMinMs = 20;
 constexpr UINT_PTR kTimerHoverLeave = 10;  // 鼠标停在边上弹出的：看鼠标走开了没有
 constexpr UINT kHoverWatchMs = 100;
 constexpr double kMediaMs = 240.0 * TP_ANIM_SCALE;  // 点封面弹出 / 收起媒体按钮
@@ -97,13 +97,13 @@ const Palette kWin11Light = {Color(255, 26, 26, 26),   Color(195, 26, 26, 26),  
                              Color(150, 26, 26, 26),   Color(255, 0, 95, 184),    Color(0, 0, 0, 0),
                              Color(70, 0, 0, 0),       Color(255, 255, 255, 255), Color(45, 0, 0, 0)};
 
-// 一个格子：打开的窗口、同一应用的窗口堆叠，或者没有打开窗口的固定应用。
+// 一个格子：打开的窗口、同一应用的窗口堆叠，或者没有打开窗口的自定义快捷方式。
 struct Tile {
     std::wstring title;
     std::shared_ptr<Bitmap> icon;
-    HWND hwnd = nullptr;  // 没运行的固定应用为 nullptr
+    HWND hwnd = nullptr;  // 没运行的自定义快捷方式为 nullptr
     bool active = false;
-    // 属于某个固定应用时才有
+    // 属于某个自定义快捷方式时才有
     std::wstring launch;
     std::wstring pinName;
     std::shared_ptr<Bitmap> pinIcon;
@@ -111,6 +111,7 @@ struct Tile {
     int pinOrder = -1;    // 在系统固定列表中的顺序，关掉最后一个窗口时用来归位
     std::wstring appKey;
     std::vector<HWND> windows;  // 堆叠才有，按窗口顺序保存；hwnd 指向代表窗口
+    bool addShortcut = false;   // 自定义模式末尾的“添加快捷方式”格子
 
     bool ContainsWindow(HWND h) const {
         return hwnd == h || std::find(windows.begin(), windows.end(), h) != windows.end();
@@ -174,7 +175,7 @@ int SliderOf(int control) { return control == kVolumeIcon || control == kVolumeT
 // 或者快捷键单独呼出的另一条边上的）。下面这些 s_ 变量都是“现在载入的那一条”的，换着用时整个换（见 InPanel），
 // 只有 s_cur、s_panelHwnd 和标了“两条共用”的几个不换
 int s_cur = 0;
-constexpr int kPanelSlots[] = {0, 1, 2};
+constexpr int kPanelSlots[] = {0, 1, 2, 3, 4, 5, 6, 7};
 HWND s_panelHwnd[kPopupPanelCount] = {};
 
 HWND s_hwnd = nullptr;
@@ -189,6 +190,7 @@ float s_tileGrow = 1;          // 格子那段有空时格子放大补位的倍�
 float s_holderRoom = 0;        // 拖过长度时给媒体多留的长度（拖的长度不算媒体），见 FitTiles
 bool s_keyNav = false;         // 最近是用键盘选的（选中项也显示缩略图）
 bool s_menuOpen = false;
+bool s_glassMenuOpen = false;  // 空白处的玻璃菜单开着：它拿走 / 还回前台时不收起迷你任务栏
 POINT s_lastMouse = {INT_MIN, INT_MIN};  // 上一次 WM_MOUSEMOVE 的位置：窗口出现、移动时系统会补发一条位置没变的
 std::vector<HWND> s_thumbWant;  // 当前格子请求预览的窗口，按组内顺序排列
 int s_thumbIdx = -1;
@@ -203,6 +205,7 @@ POINT s_pos = {};   // 窗口在屏幕上的位置
 int s_first = 0;    // 横向滚动：第一个可见的格子序号
 int s_visible = 0;  // 一屏能放下几个
 int s_hover = -1;   // 鼠标下的格子：-1 无，0 开始按钮，i+1 第 i 个格子
+bool s_hoverMenu = false;  // 鼠标在最前面的菜单按钮上
 int s_sel = 0;      // 选中的格子（键盘焦点），编号同上
 bool s_open = false;
 bool s_preview = false;      // 设置窗口里调大小时的预览：不抢前台、鼠标点不到，过一会儿自己收起
@@ -359,6 +362,8 @@ bool s_sliderPill[2] = {};          // 胶囊样式：横排时单独放在图�
 Slider s_sliders[2];
 HMONITOR s_monitor = nullptr;  // 弹窗所在的屏幕，亮度调的是它
 HMONITOR s_forceMonitor = nullptr;  // 不为空：这次弹在这块屏幕上（快捷键“在下一块屏幕弹出”）
+int s_forceEdge = -1;              // >= 0：这次弹在这条边上（长显时其它屏幕上的那条，不按底部 + 侧边来分）
+bool g_pinnedMode = false;         // 显示方式设成了长显：迷你任务栏一直开着，不自动收起
 bool s_hasVolume = false;      // 有没有可用的播放设备
 float s_volume = 0;
 bool s_muted = false;
@@ -384,6 +389,7 @@ DWORD s_trayModeAt = 0;
 DWORD s_trayIdleAt = 0;        // 点完了、看不到菜单的时间；0 = 还在点或者菜单开着
 int s_trayHot = -1;            // 右键的那一格，菜单开着时一直亮着
 bool s_trayRefocused = false;  // 菜单关了以后已经试过把前台拿回来
+bool s_trayMenuSeen = false;   // 这次右键确实看到程序的菜单了（没看到就不收起迷你任务栏）
 
 // Wi-Fi 和蓝牙开关（弹出时按设置定下来；这台电脑上没有的不显示）
 int s_radioCount = 0;              // 这次显示几个按钮
@@ -415,6 +421,7 @@ int s_hoverExtra = kExtraNone;
 // 鼠标停在屏幕边上弹出
 DWORD s_edgeSince = 0;     // 鼠标从什么时候起停在边上，0 = 不在
 bool s_edgeArmed = true;   // 弹过一次以后要先离开那条边才会再弹
+HMONITOR s_edgeArmedOn = nullptr;  // 上次弹在哪块屏幕上：鼠标直接移到别的屏幕的边上时，那边照样弹
 bool s_hoverOpen = false;  // 这次是鼠标停在边上弹出来的、还没点过：不抢前台，鼠标走开就收起
 DWORD s_hoverAwayAt = 0;   // 鼠标走开的时间，0 = 还在上面
 
@@ -546,21 +553,52 @@ bool CanHideApps() { return s_multiBar && FreeLayout(); }
 bool StartShown() { return !CanHideApps() || Mods().start; }
 bool WindowsShown() { return !CanHideApps() || Mods().windows; }
 
+// 最前面的菜单按钮：和开始按钮一样的方块，点一下弹出“切换来源 / 设置”的玻璃菜单。
+// 它紧挨在开始按钮后面（竖排时就在开始图标正下方），不占模块列表，只有开始菜单那一行不显示
+bool MenuButtonVisible() { return !s_compact; }
+
+// 和开始按钮一样大
+float MenuButtonSize() { return s_L.tile * s_L.modK[kModStart]; }
+
+// 按顺序排时，菜单按钮占的长度（含它前面的间隔）
+float MenuButtonSlot() {
+    return MenuButtonVisible() && !FreeLayout() ? MenuButtonSize() + s_L.gap : 0;
+}
+
+RectF MenuButtonRect() {
+    const Layout& L = s_L;
+    float t = MenuButtonSize();
+    if (L.modLen[kModStart] > 0) {  // 紧挨在开始按钮后面
+        float at = L.modPos[kModStart] + L.modLen[kModStart] + L.gap;
+        if (Vertical()) return RectF(L.modC[kModStart] - t / 2, at, t, t);
+        return RectF(at, L.modC[kModStart] - t / 2, t, t);
+    }
+    // 没有开始按钮（多条边自由布局里把它藏了）：放在图标区最前面
+    if (Vertical()) return RectF(L.panelX + L.pad + (L.rowH - t) / 2, L.panelY + L.pad, t, t);
+    return RectF(L.panelX + L.pad, L.panelY + L.pad + L.titleH + (L.rowH - t) / 2, t, t);
+}
+
+bool MenuButtonAt(int x, int y) {
+    return MenuButtonVisible() && MenuButtonRect().Contains(static_cast<REAL>(x), static_cast<REAL>(y));
+}
+
 // 自由布局的框按换成自由布局时的图标大小算（见 ModuleSet::freeScale），按顺序排时按现在的图标大小
 int LayoutIconSize() { return FreeLayout() && Mods().freeScale > 0 ? Mods().freeScale : s_look.iconSize; }
 
 // 格子里的图标画多大（格子边长的一半再乘这个）：自由布局里改图标大小只改图标，格子、面板不变
 float GlyphK() { return FreeLayout() ? std::clamp(static_cast<float>(s_look.iconSize) / LayoutIconSize(), 0.5f, 1.9f) : 1.0f; }
 
-// 读图标用的大小（像素）：格子边长的三分之二，图标大小、窗口格子调大了也清楚
+// 读图标用的大小（像素）：和 DrawTile 里画出来的一样大，取回来正好 1:1 贴上去，不用再缩放
 int IconPx() {
     const ModuleSet& mods = Mods();
-    float k = std::max(1.0f, mods.scale[kModWindows] / 100.0f);
     if (FreeLayout()) {  // 自由布局：窗口格子按框的粗细（不超过长度）定大小
         const FreeBox& b = mods.box[kModWindows];
-        k = std::max(1.0f, std::min(b.w, b.h) / 48);
+        float k = std::max(1.0f, std::min(b.w, b.h) / 48);
+        return std::max(1, static_cast<int>(std::lround(Px(32.0f * s_look.iconSize / 100 * k))));
     }
-    return static_cast<int>(std::lround(Px(32.0f * s_look.iconSize / 100 * k)));
+    float tile = Px(48.0f * LayoutIconSize() / 100.0f * s_tileGrow) *
+                 std::max(1.0f, mods.scale[kModWindows] / 100.0f);
+    return std::max(1, static_cast<int>(std::lround(tile / 2)));
 }
 
 // 面板贴着的那条屏幕边有多长（横排是宽，竖排是高）
@@ -860,6 +898,7 @@ float PlaceModules(Layout& L, float start) {
         L.modPos[seq[i]] = at;
         L.modLen[seq[i]] = ModuleLen(L, seq[i]);
         at += L.modLen[seq[i]];
+        if (seq[i] == kModStart) at += MenuButtonSlot();  // 菜单按钮紧挨在开始按钮后面（竖排时正下方）
     }
     // 以起点和中线为原点放大缩小
     for (int m = 0; m < kModuleCount; ++m) {
@@ -936,7 +975,8 @@ void ComputeSequence() {
     int seq[kModuleCount];
     float sepBefore[kModuleCount];
     int count = ModuleSequence(L, seq, sepBefore);
-    float fixed = 2 * L.pad;
+    float lead = MenuButtonSlot();
+    float fixed = 2 * L.pad + lead;
     for (int i = 0; i < count; ++i) fixed += sepBefore[i] + ModuleLen(L, seq[i]);
     // 图标那一行（竖排时那一列）多高（宽）：最大的模块那么大。横排时占两行的媒体放大了也可能撑高这一行
     L.rowH = L.wTile;
@@ -1027,7 +1067,12 @@ void ComputeSequence() {
     if (L.mediaTall) {
         float mediaLen = ModuleLen(L, kModMedia);
         mediaStart0 = L.pad;
-        for (int i = 0; i < mediaAt; ++i) mediaStart0 += sepBefore[i] + ModuleLen(L, seq[i]);
+        bool startBeforeMedia = false;
+        for (int i = 0; i < mediaAt; ++i) {
+            mediaStart0 += sepBefore[i] + ModuleLen(L, seq[i]);
+            startBeforeMedia = startBeforeMedia || seq[i] == kModStart;
+        }
+        if (startBeforeMedia) mediaStart0 += MenuButtonSlot();
         mediaStart0 += sepBefore[mediaAt];
         sepAfterMedia = mediaAt + 1 < count ? sepBefore[mediaAt + 1] : 0;
         float afterRoom = fixed - (mediaStart0 + mediaLen) - sepAfterMedia - L.pad;
@@ -1751,6 +1796,8 @@ void ApplyFreeLayout(Layout& L) {
     PlaceMissing(L);
     CutMediaRoom();
     float u = FreeUnit();
+    L.sepCount = 0;
+    L.rowH = v ? mods.freeW * u : mods.freeH * u;
     // 面板：那块区域加上四周的边距（横排时还有标题那一行）
     L.panelW = 2 * L.pad + (mods.freeW - (v ? 0 : s_mediaCut)) * u;
     L.panelH = 2 * L.pad + L.titleH + (mods.freeH - (v ? s_mediaCut : 0)) * u;
@@ -1758,8 +1805,11 @@ void ApplyFreeLayout(Layout& L) {
     L.panelY = v ? L.margin : L.margin + L.topGap;
     L.freeX = L.panelX + L.pad;
     L.freeY = L.panelY + L.pad + L.titleH;
-    L.sepCount = 0;
-    L.rowH = v ? mods.freeW * u : mods.freeH * u;
+    // 菜单按钮紧挨在开始按钮后面：排列方向的末尾多留一格，面板放得下
+    if (MenuButtonVisible()) {
+        RectF sb = FreeRect(kModStart);
+        (v ? L.panelH : L.panelW) += std::max(1.0f, std::min(sb.Width, sb.Height)) + L.gap;
+    }
     // 各模块沿排列方向的起点、长度和中线记成它的框（编辑模式、标题的小牌子用）
     for (int m = 0; m < kModuleCount; ++m) {
         L.modPos[m] = L.modLen[m] = 0;
@@ -1937,6 +1987,45 @@ void DrawLabel(Graphics& g, const wchar_t* text, const Font& font, const RectF& 
 // 格子里各种底色块的圆角：跟着面板的圆角变（面板方一点，块也方一点）；Win11 原版和系统任务栏的按钮一样是 4
 float PillRadius() { return Win11Style() ? Px(4) : std::clamp(s_L.radius * 0.55f, Px(4), Px(12)); }
 
+// 菜单按钮的齿轮：实心齿轮 + 中间小孔，颜色和开始按钮的 Windows 标志一样用强调色。
+// 整体直径按开始图标实际画出来的大小（开始图标四周有留白）对齐
+void DrawMenuGlyph(Graphics& g, const RectF& r, const Color& color) {
+    float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+    // 开始图标是 2 个边长 r.Width/6 的方块 + r.Width/24 的缝，整体占 r.Width * 3/8；齿轮再放大 20%
+    float outer = r.Width * (3.0f / 8.0f) * 1.2f * GlyphK() / 2;
+    float root = outer * 0.74f, hole = outer * 0.30f;
+    const double pi = 3.14159265358979323846;
+    const int teeth = 8;
+    std::vector<PointF> pts;
+    pts.reserve(teeth * 4);
+    for (int i = 0; i < teeth; ++i) {
+        double a = i * 2 * pi / teeth, pitch = 2 * pi / teeth;
+        const double rootSpan = pitch * 0.28, tipSpan = pitch * 0.16;
+        pts.push_back(PointF(cx + static_cast<float>(std::cos(a - rootSpan) * root),
+                             cy + static_cast<float>(std::sin(a - rootSpan) * root)));
+        pts.push_back(PointF(cx + static_cast<float>(std::cos(a - tipSpan) * outer),
+                             cy + static_cast<float>(std::sin(a - tipSpan) * outer)));
+        pts.push_back(PointF(cx + static_cast<float>(std::cos(a + tipSpan) * outer),
+                             cy + static_cast<float>(std::sin(a + tipSpan) * outer)));
+        pts.push_back(PointF(cx + static_cast<float>(std::cos(a + rootSpan) * root),
+                             cy + static_cast<float>(std::sin(a + rootSpan) * root)));
+    }
+    GraphicsPath path;
+    path.SetFillMode(FillModeAlternate);
+    path.AddPolygon(pts.data(), static_cast<INT>(pts.size()));
+    path.AddEllipse(cx - hole, cy - hole, hole * 2, hole * 2);
+    SolidBrush brush(color);
+    g.FillPath(&brush, &path);
+}
+
+void DrawMenuButton(Graphics& g) {
+    if (!MenuButtonVisible()) return;
+    const RectF r = MenuButtonRect();
+    const Palette& pal = Colors();
+    if (s_hoverMenu) FillRound(g, r, std::min(r.Width * 0.28f, s_L.radius * 0.55f), pal.pillTop);
+    DrawMenuGlyph(g, r, pal.accent);
+}
+
 // 高亮块：一颗小玻璃珠，上亮下暗，带一圈细亮边。Win11 原版是平的一块，和系统任务栏鼠标指着的按钮一样
 void DrawPill(Graphics& g) {
     if (s_pillIndex < 0) return;
@@ -2021,7 +2110,16 @@ void DrawTile(Graphics& g, int idx) {
     }
     float step = item.windows.empty() ? 0.0f : std::min(Px(4), r.Width * 0.10f);
     float is = std::max(1.0f, std::min(r.Width / 2 * glyph, r.Width - Px(2) - step));
-    RectF iconRect(cx - is / 2, cy - is / 2, is, is);
+    // 图标落在整像素上：取回来的图标就是按这个大小要的，这样贴上去才对得上
+    is = std::floor(is + 0.5f);
+    RectF iconRect(std::floor(cx - is / 2 + 0.5f), std::floor(cy - is / 2 + 0.5f), is, is);
+    if (item.addShortcut) {  // 加号：点一下选快捷方式
+        float bar = std::max(Px(2), is * 0.12f), arm = is * 0.32f;
+        Color color = ToneLight() ? Color(255, 70, 70, 78) : Color(255, 235, 235, 240);
+        FillRound(g, RectF(cx - bar / 2, cy - arm, bar, arm * 2), bar / 2, color);
+        FillRound(g, RectF(cx - arm, cy - bar / 2, arm * 2, bar), bar / 2, color);
+        return;
+    }
     if (step > 0) {
         iconRect.Offset(-step / 2, step / 2);
         RectF back = iconRect;
@@ -2032,11 +2130,11 @@ void DrawTile(Graphics& g, int idx) {
         float inset = std::min(Px(2), is / 8);
         iconRect.Inflate(-inset, -inset);
     }
-    if (item.icon) g.DrawImage(item.icon.get(), iconRect);
+    if (item.icon) DrawIcon(g, item.icon.get(), iconRect);
     else FillRound(g, iconRect, Px(4), pal.separator);
     if (item.windows.empty()) DrawScreenBadge(g, r, item.hwnd);
 
-    // 和 Win11 任务栏一样：当前窗口是一条长的强调色短线，其它打开的窗口是短点，没运行的固定应用没有。
+    // 和 Win11 任务栏一样：当前窗口是一条长的强调色短线，其它打开的窗口是短点，没运行的自定义快捷方式没有。
     // 竖排时竖着画在靠屏幕边的那一侧
     float len = item.active || urgent ? Px(16) : Px(6);
     RectF bar(cx - len / 2, r.Y + r.Height - Px(6), len, Px(3));
@@ -2719,6 +2817,7 @@ const wchar_t* EdgeLabel(int edge) {
 std::wstring PanelTitle() {
     int shown = s_hover >= 0 ? s_hover : s_sel;
     if (s_editing) return TrF(L"%ls · %ls", EdgeLabel(s_edge), EditText().c_str());
+    if (s_hoverMenu) return Tr(L"菜单");
     if (s_drag != kNone) return SliderText(SliderOf(s_drag));
     if (s_hoverControl != kNone) return SliderText(SliderOf(s_hoverControl));
     if (s_hoverRadio >= 0) return RadioText(s_radioIds[s_hoverRadio]);
@@ -2923,6 +3022,7 @@ void DrawContent(Graphics& g) {
         Tone tone(EditPartRect(kPartRadios));
         DrawRadios(g);
     });
+    DrawMenuButton(g);
     if (s_editing) DrawEditFrame(g);
 }
 
@@ -3508,7 +3608,7 @@ bool s_scaleLayout = false;
     X(s_radio) X(s_hoverRadio) X(s_radioFailed) X(s_radioPolls) X(s_showMedia) X(s_showIme)\
     X(s_showBattery) X(s_mediaOpen) X(s_mediaFrom) X(s_mediaStart) X(s_mediaLeaving) X(s_media)\
     X(s_ime) X(s_battery) X(s_coverFrom) X(s_coverScaled) X(s_drawK) X(s_imeTarget)\
-    X(s_hoverExtra) X(s_edgeSince) X(s_edgeArmed) X(s_hoverOpen) X(s_hoverAwayAt) X(s_compact)\
+    X(s_hoverExtra) X(s_edgeSince) X(s_edgeArmed) X(s_edgeArmedOn) X(s_hoverOpen) X(s_hoverAwayAt) X(s_compact)\
     X(s_startPending) X(s_followStart) X(s_startMode) X(s_startSeen) X(s_startTyped) X(s_startAt) X(s_startClosedAt)\
     X(s_glass) X(s_base) X(s_baseValid) X(s_canvasDC) X(s_canvas) X(s_canvasOld)\
     X(s_bits) X(s_canvasW) X(s_canvasH) X(s_pillIndex) X(s_pillAt) X(s_pillFrom)\
@@ -3895,6 +3995,7 @@ void ClickExtra(int extra) {
 
 POINT MenuAnchor(const RectF& r);
 HWND ChooseStackWindow(const Tile& item, POINT at, const wchar_t* prompt);
+void ShowBlankMenu(POINT client);
 
 void ActivateWindow(HWND hwnd, bool minimizeActive) {
     if (!IsWindow(hwnd)) {
@@ -3924,6 +4025,11 @@ void ActivateIndex(int idx, bool newInstance = false, bool byMouse = false) {
     }
     if (idx < 0 || idx > ItemCount()) return;
     Tile item = s_items[idx - 1];
+    if (item.addShortcut) {
+        std::vector<std::wstring> paths = Pinned_BrowseShortcuts(s_hwnd);
+        if (!paths.empty() && Pinned_AddShortcuts(paths)) HideNow();  // 下次弹出按新列表排
+        return;
+    }
     if (!item.launch.empty() && (newInstance || !item.hwnd)) {
         Launch(item.launch);
         return;
@@ -3957,7 +4063,7 @@ std::wstring TileSearch(const Tile& tile, const std::wstring& exe) {
     return ToLower(tile.title + L"\n" + tile.pinName + L"\n" + exe);
 }
 
-// 最后一个窗口关掉后，把这个固定应用放回未打开的固定应用区。
+// 最后一个窗口关掉后，把这个自定义快捷方式放回未打开的快捷方式区。
 bool RemoveWindowTile(std::vector<Tile>& tiles, HWND hwnd) {
     auto closed = std::find_if(tiles.begin(), tiles.end(), [&](const Tile& t) { return t.hwnd == hwnd; });
     if (closed == tiles.end()) return false;
@@ -4046,6 +4152,8 @@ enum MenuCmd : UINT {
     kCmdMaximize,
     kCmdRecent = 100,  // 最近项：kCmdRecent + 序号
     kCmdMoveTo = 200,  // 移到另一块屏幕：kCmdMoveTo + 它在 MonitorsInOrder 里的序号
+    kCmdRemoveShortcut = 300,  // 从迷你任务栏移除自定义快捷方式
+    kCmdSwitchPinnedSource = 400,  // 空白处右键：在系统任务栏固定应用 / 自定义快捷方式之间切换
     kCmdTargetWindow = 1000,  // 堆叠菜单里选单个窗口
 };
 constexpr size_t kMaxRecent = 10;
@@ -4197,7 +4305,7 @@ void ShowAudioMenu() {
 // 右键格子：尽量和系统任务栏的右键菜单一样。
 // 运行中的窗口：跳转列表的“最近”项；应用名（再开一个）、以管理员身份运行、打开文件所在的位置；
 // 还原 / 最小化 / 最大化、移到另一块屏幕（不止两块时选哪一块）；“最大化时不隐藏任务栏”（关着“最大化或全屏时隐藏任务栏”时是“最大化时隐藏任务栏”）；关闭这个窗口，同一个程序开着好几个窗口时还能一次全关。
-// 没运行的固定应用、打字筛选出来的应用：“最近”项；打开、以管理员身份运行、打开文件所在的位置。
+// 没运行的自定义快捷方式、打字筛选出来的应用：“最近”项；打开、以管理员身份运行、打开文件所在的位置。
 // at：菜单的位置（客户区坐标），对齐方式见 MenuAlign
 void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
     if (idx == 0) {
@@ -4241,6 +4349,11 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
     if (!app.launch.empty()) AppendMenuW(menu, MF_STRING, kCmdLaunch, hwnd ? MenuText(app.name).c_str() : Tr(L"打开"));
     if (!app.runAs.empty()) AppendMenuW(menu, MF_STRING, kCmdRunAs, Tr(L"以管理员身份运行"));
     if (!app.location.empty()) AppendMenuW(menu, MF_STRING, kCmdLocation, Tr(L"打开文件所在的位置"));
+    // 自定义快捷方式：可以直接从这个列表里去掉
+    if (g_settings.pinnedSource == kPinnedSourceCustom && item.pinOrder >= 0 && !item.launch.empty()) {
+        separate();
+        AppendMenuW(menu, MF_STRING, kCmdRemoveShortcut, Tr(L"从迷你任务栏移除"));
+    }
     if (stackMenu) {
         separate();
         if (HMENU sub = CreatePopupMenu()) {
@@ -4307,6 +4420,10 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
             OpenFileLocation(app.location);
             HideNow();
             return;
+        case kCmdRemoveShortcut:
+            Pinned_RemoveShortcut(item.launch);
+            HideNow();  // 下次弹出按剩下的列表重排
+            return;
         case kCmdRestore: WindowCommand(hwnd, SC_RESTORE); return;
         case kCmdMinimize: WindowCommand(hwnd, SC_MINIMIZE); return;
         case kCmdMaximize: WindowCommand(hwnd, SC_MAXIMIZE); return;
@@ -4337,7 +4454,11 @@ void ShowSelectedMenu() {
 // 右键直接打开程序的托盘菜单，迷你任务栏留着等菜单关闭。
 void ActivateTray(int i, bool right) {
     if (i < 0 || i >= TrayCells() || !TrayOnPage(i)) return;
-    if (right && Tray_Busy()) return;
+    if (right && Tray_Busy()) {
+        Log(L"托盘：上一次点击还没完（有延迟），这次右键先跳过");
+        return;
+    }
+    Log(L"托盘：%ls第 %d 个（%ls）", right ? L"右键" : L"点", i, s_tray[i].name.c_str());
     TrayApp app = s_tray[i];
     TrayMenuAnchor anchor;
     if (right) {
@@ -4348,6 +4469,7 @@ void ActivateTray(int i, bool right) {
         s_trayModeAt = GetTickCount();
         s_trayIdleAt = 0;
         s_trayRefocused = false;
+        s_trayMenuSeen = false;
         s_trayHot = i;
         SetTimer(s_hwnd, kTimerTrayMenu, kTrayWatchMs, nullptr);
         Redraw();
@@ -4385,6 +4507,8 @@ void WatchTrayMenu() {
     DWORD now = GetTickCount();
     HWND fg = GetForegroundWindow();
     bool busy = Tray_Busy() && now - s_trayModeAt < kTrayBusyMaxMs;
+    // 真正的菜单（#32768 / 程序自己的弹出窗口）：看到过就记下来。光是“隐藏的图标”展开着不算
+    if (Tray_MenuShowing() || (fg != s_hwnd && Tray_IsMenuWindow(fg))) s_trayMenuSeen = true;
     if (busy || Tray_MenuShowing() || AnyMenuShowing() || (fg != s_hwnd && Tray_IsMenuWindow(fg))) {
         s_trayIdleAt = 0;
         return;
@@ -4400,9 +4524,22 @@ void WatchTrayMenu() {
         return;
     }
     if (fg && IsWindowVisible(fg) && !IsShellUi(fg)) {
+        if (!s_trayMenuSeen) {
+            // 菜单没出来（有的程序不认这种点击）：别把迷你任务栏也收起来，用户还能接着点
+            Log(L"托盘：没看到菜单（前台是 %ls），迷你任务栏留着", GetClassNameStr(fg).c_str());
+            EndTrayMode();
+            return;
+        }
         Log(L"托盘：菜单关了，前台换成 %ls，收起迷你任务栏", GetClassNameStr(fg).c_str());
         EndTrayMode();
         Popup_Hide();
+        return;
+    }
+    if (fg && IsShellUi(fg)) {
+        // 前台还停在系统托盘 / 隐藏的图标上：程序自己的菜单可能刚出来还没来得及认出来。
+        // 这时候把前台抢回来会把刚弹出的菜单关掉（右键“要点很多次才成功一次”多半就是这一步）
+        Log(L"托盘：前台是 %ls，先不抢，菜单可能还在出来", GetClassNameStr(fg).c_str());
+        EndTrayMode();
         return;
     }
     if (s_trayRefocused) return;
@@ -4425,7 +4562,7 @@ bool IsStartUi(HWND h) {
 }
 
 void Open(bool preview, bool startMenu = false, bool hover = false, bool companion = false,
-          HMONITOR openedStartOn = nullptr, int placementOverride = -1);
+          HMONITOR openedStartOn = nullptr, int placementOverride = -1, bool pinned = false);
 
 // 弹出动画放完：打开开始菜单。藏着的系统任务栏不放出来，迷你任务栏留着，开始菜单关了再收起
 void BeginStart() {
@@ -6553,6 +6690,8 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_ACTIVATE:
+            // 玻璃菜单拿走了前台：那是菜单自己在用键盘，迷你任务栏不收
+            if (s_glassMenuOpen) return 0;
             // 两条一起开着时在两条之间换来换去：都不收起，换过来的这一条接着用键盘
             if (IsOtherPanel(reinterpret_cast<HWND>(lParam))) {
                 if (LOWORD(wParam) == WA_INACTIVE) {
@@ -6601,6 +6740,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (LOWORD(wParam) == WA_INACTIVE && s_open) {
+                if (g_pinnedMode) return 0;  // 长显：不自动收起，也不把前台抢回来
                 HWND to = reinterpret_cast<HWND>(lParam);
                 if (!to) to = GetForegroundWindow();
                 // 刚弹出就失去前台，又没按着鼠标键（不是用户点了别处）：点别处收起后再弹出时，
@@ -6782,9 +6922,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             bool free = hit < 0 && control == kNone && radio < 0 && extra == kExtraNone;
             int tray = free ? TrayAt(x, y) : -1;
             bool overTray = free && OverTray(x, y);
+            bool overMenu = free && MenuButtonAt(x, y);
             MediaHover(IsMediaPart(extra));
             if (hit != s_hover || control != s_hoverControl || radio != s_hoverRadio || extra != s_hoverExtra ||
-                tray != s_hoverTray || overTray != s_overTray) {
+                tray != s_hoverTray || overTray != s_overTray || overMenu != s_hoverMenu) {
                 if (radio != s_hoverRadio && s_hoverRadio >= 0) s_radioFailed &= ~(1 << s_radioIds[s_hoverRadio]);
                 s_hover = hit;
                 s_hoverControl = control;
@@ -6792,6 +6933,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 s_hoverExtra = extra;
                 s_hoverTray = tray;
                 s_overTray = overTray;
+                s_hoverMenu = overMenu;
                 if (hit >= 0) s_sel = hit;
                 Redraw();
             }
@@ -6813,6 +6955,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             s_hoverExtra = kExtraNone;
             s_hoverTray = -1;
             s_overTray = false;
+            s_hoverMenu = false;
             MediaHover(false);
             Redraw();
             return 0;
@@ -6880,6 +7023,15 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ClickExtra(extra);
                 return 0;
             }
+            if (MenuButtonAt(x, y)) {
+                const RectF r = MenuButtonRect();
+                POINT at = {static_cast<LONG>(r.X + r.Width / 2), static_cast<LONG>(r.Y + r.Height)};
+                if (Vertical())
+                    at = {s_edge == kEdgeLeft ? static_cast<LONG>(r.X + r.Width) : static_cast<LONG>(r.X),
+                          static_cast<LONG>(r.Y + r.Height / 2)};
+                ShowBlankMenu(at);
+                return 0;
+            }
             int hit = HitTest(x, y);
             if (hit >= 0) ActivateIndex(hit, (wParam & MK_SHIFT) != 0, true);
             else ActivateTray(TrayAt(x, y), false);
@@ -6911,10 +7063,16 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             int hit = HitTest(pt.x, pt.y);
             int control = hit < 0 ? ControlAt(pt.x, pt.y) : kNone;
+            int tray = hit < 0 && control == kNone ? TrayAt(pt.x, pt.y) : -1;
+            int extra = hit < 0 && control == kNone && tray < 0 ? ExtraAt(pt.x, pt.y) : kExtraNone;
+            int radio = hit < 0 && control == kNone ? RadioAt(pt.x, pt.y) : -1;
+            if (g_settings.debugLog)
+                Log(L"RCLICK (%d,%d) hit=%d control=%d radio=%d tray=%d extra=%d cells=%d page=%d", pt.x, pt.y, hit,
+                    control, radio, tray, extra, TrayCells(), s_trayPage + 1);
             if (hit >= 0) ShowItemMenu(hit, pt);
             else if (control == kVolumeIcon || control == kVolumeTrack) ShowAudioMenu();
-            else if (int radio = RadioAt(pt.x, pt.y); radio >= 0) OpenRadioPanel(radio);
-            else ActivateTray(TrayAt(pt.x, pt.y), true);
+            else if (radio >= 0) OpenRadioPanel(radio);
+            else if (tray >= 0) ActivateTray(tray, true);
             return 0;  // 不交给 DefWindowProc，免得它再发一次 WM_CONTEXTMENU
         }
 
@@ -7022,6 +7180,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         ApplyFilter();
                         break;
                     }
+                    if (g_pinnedMode) break;  // 长显：不收起
                     // 先收起再把焦点交还给原来的窗口，随后的失活消息就不会当成“刚弹出就失去前台”
                     Popup_Hide();
                     if (s_prevForeground && IsWindow(s_prevForeground)) ForceForeground(s_prevForeground);
@@ -7095,10 +7254,11 @@ std::wstring WindowAppKey(const WindowEntry& window, const PinnedApp* pin) {
     return L"exe:" + window.exePath;
 }
 
-// 固定应用打开后，窗口和其他打开的窗口一起按原先的窗口顺序排。
+// 自定义快捷方式模式只显示用户添加的快捷方式；系统任务栏模式还会把没固定的窗口接在后面。
 std::vector<Tile> BuildTiles(const std::vector<WindowEntry>& windows, const std::vector<PinnedApp>& pins) {
     std::vector<Tile> tiles;
     tiles.reserve(pins.size() + windows.size());
+    bool onlyPinned = g_settings.showPinnedApps && g_settings.pinnedSource == kPinnedSourceCustom;
     std::vector<int> pinForWindow(windows.size(), -1);
     for (size_t p = 0; p < pins.size(); ++p) {
         const PinnedApp& pin = pins[p];
@@ -7119,20 +7279,87 @@ std::vector<Tile> BuildTiles(const std::vector<WindowEntry>& windows, const std:
         const WindowEntry& w = windows[i];
         int order = pinForWindow[i];
         if (order < 0) {
+            if (onlyPinned) continue;  // 自定义模式不补入没添加的窗口
             tiles.push_back({w.title, w.icon, w.hwnd, w.active, {}, {}, nullptr});
         } else {
             const PinnedApp& pin = pins[order];
-            tiles.push_back({w.title, w.icon ? w.icon : pin.icon, w.hwnd, w.active, pin.launch, pin.name, pin.icon, {}, order});
+            // 自定义模式用用户添加的快捷方式图标，避免程序自己的窗口图标缺失时显示空白
+            std::shared_ptr<Bitmap> icon = onlyPinned && pin.icon ? pin.icon : (w.icon ? w.icon : pin.icon);
+            tiles.push_back({w.title, icon, w.hwnd, w.active, pin.launch, pin.name, pin.icon, {}, order});
         }
         Tile& tile = tiles.back();
         tile.appKey = WindowAppKey(w, order < 0 ? nullptr : &pins[order]);
         tile.search = TileSearch(tile, NormalizeExeName(w.exePath));
+    }
+    if (onlyPinned) {  // 末尾放一个“＋”格子，点一下就能选快捷方式加进来
+        Tile add;
+        add.title = Tr(L"添加快捷方式");
+        add.addShortcut = true;
+        tiles.push_back(std::move(add));
     }
     return tiles;
 }
 
 std::vector<Tile> BuildTiles(const std::vector<WindowEntry>& windows) {
     return BuildTiles(windows, g_settings.showPinnedApps ? LoadPinnedApps(IconPx()) : std::vector<PinnedApp>{});
+}
+
+// 显示快捷方式的开关改了：打开着的迷你任务栏马上换成新的格子，面板大小跟着变
+void ReloadPinnedTiles() {
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_hwnd || !s_open || s_preview) continue;
+        s_allItems = WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor))
+                                    : std::vector<Tile>();
+        const int firstIconPx = IconPx();
+        s_items = GroupTiles(s_allItems);
+        s_filter.clear();
+        s_lockedItemsW = 0;
+        s_hover = -1;
+        s_keyNav = false;
+        s_thumbIdx = -1;
+        HideThumb();
+        s_sel = DefaultSelection();
+        FitTiles();
+        FitScreen();
+        // 格子的最终大小定了：图标按实际显示的大小再取一遍，画的时候 1:1
+        if (IconPx() != firstIconPx) {
+            s_allItems = WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor))
+                                        : std::vector<Tile>();
+            s_items = GroupTiles(s_allItems);
+        }
+        s_first = std::clamp(s_first, 0, std::max(0, ItemCount() - s_visible));
+        UpdatePlacement();
+        s_baseValid = false;
+        s_pillIndex = -1;
+        Redraw();
+    }
+}
+
+// 空白处右键：切换快捷方式的来源（第一项写的是切过去以后的那个来源）、打开设置
+void ShowBlankMenu(POINT client) {
+    const bool custom = g_settings.pinnedSource == kPinnedSourceCustom;
+    const std::vector<std::wstring> items = {
+        Tr(custom ? L"系统任务栏固定应用" : L"自定义快捷方式"),
+        Tr(L"设置..."),
+    };
+    POINT at = {client.x + s_pos.x, client.y + s_pos.y};
+    s_menuOpen = true;
+    s_glassMenuOpen = true;
+    HideThumb();
+    const int selected = GlassMenu_Show(s_hwnd, at, items);
+    s_menuOpen = false;
+    s_glassMenuOpen = false;
+    if (selected == 1) {
+        SettingsDialog_Show();
+        return;
+    }
+    if (selected != 0) return;
+    g_settings.pinnedSource = custom ? kPinnedSourceSystem : kPinnedSourceCustom;
+    SaveSettings();
+    Pinned_ClearCache();               // 两种来源的图标和列表不一样
+    SettingsDialog_SettingsChanged();  // 设置窗口开着的话，来源那一行跟着变
+    ReloadPinnedTiles();
 }
 
 }  // namespace
@@ -7170,7 +7397,7 @@ void Popup_Init() {
     if (AnyModuleSet(&ModuleSet::radios) && s_hwnd) Radios_Query(s_hwnd);
     if (s_hwnd) SetTimer(s_hwnd, kTimerTray, kTrayRefreshMs, nullptr);
 
-    // 提前读一遍固定的应用和图标，第一次弹出时就不卡
+    // 提前读一遍自定义快捷方式和图标，第一次弹出时就不卡
     if (g_settings.showPinnedApps) {
         POINT origin = {0, 0};
         s_look = LookFromSettings();
@@ -7267,9 +7494,18 @@ void LoadModules(bool preview) {
     s_battery = Battery_Get();
     s_showBattery = mods.battery && !s_compact && s_battery.present;
     s_hoverExtra = kExtraNone;
+    s_hoverMenu = false;
 
     // 托盘图标用后台读好的（面板宽度弹出时就定了，弹出期间读到的新结果留到下次）
     s_tray = mods.tray ? Tray_Hidden() : std::vector<TrayApp>();
+    if (!preview && g_settings.debugLog && !s_tray.empty()) {  // 诊断：每个托盘格子的程序，逐个右键验证时对照
+        std::wstring list;
+        for (size_t i = 0; i < s_tray.size(); ++i) {
+            if (!list.empty()) list += L" | ";
+            list += std::to_wstring(i) + L"=" + s_tray[i].name + L"(" + s_tray[i].exe + L")";
+        }
+        Log(L"托盘列表：%ls", list.c_str());
+    }
     s_trayStyle = s_look.trayStyle;
     s_hoverTray = -1;
     s_overTray = false;
@@ -7281,8 +7517,12 @@ void LoadModules(bool preview) {
 }
 
 // companion：跟着另一条一起弹出的（底部和侧边一起），不抢前台，点了它才拿前台
-void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR openedStartOn, int placementOverride) {
+// pinned：长显的那条，一直开着、不自动收起，只显示不抢前台
+void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR openedStartOn, int placementOverride,
+          bool pinned) {
     if (!s_hwnd) return;
+    const int forcedEdge = s_forceEdge;  // 长显时其它屏幕上的那条：直接按那块屏幕设的边
+    s_forceEdge = -1;
     if (!preview) FinishEditing(false);
     s_preview = preview;
     EndHoverOpen();
@@ -7294,8 +7534,8 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
         s_align = s_previewAlign;
     }
     s_placed = placementOverride >= 0 ? placementOverride : s_edge;
-    s_multiBar = PopupBarCount(s_placed) > 1 && !startMenu;
-    s_edge = PopupPanelEdge(s_placed, s_cur);
+    s_multiBar = forcedEdge < 0 && PopupBarCount(s_placed) > 1 && !startMenu;
+    s_edge = forcedEdge >= 0 ? forcedEdge : PopupPanelEdge(s_placed, s_cur);
     s_look = preview ? s_previewLook : LookFromSettings();
     if (preview) {
         if (Vertical()) {
@@ -7305,6 +7545,13 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
         }
     } else {
         LoadPanelAlignment(mon);
+        // 其它屏幕上的那条也对齐到那块屏幕自己的位置（“每块屏幕分别设置”开着时）
+        if (forcedEdge >= 0 && !Vertical() && g_settings.popupPerScreen) {
+            if (const ScreenPlace* place = FindScreenPlace(g_settings.screens, MonitorKey(mon))) {
+                s_align = place->align;
+                s_offset = place->offset;
+            }
+        }
     }
     // 开始菜单靠左时会盖住贴在左边的那一列：这时从底边弹
     if (startMenu && s_edge == kEdgeLeft && !SystemTaskbarCentered()) s_edge = kEdgeBottom;
@@ -7350,6 +7597,7 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     LoadModules(preview);
 
     s_allItems = WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor)) : std::vector<Tile>();
+    const int firstIconPx = IconPx();
     s_items = GroupTiles(s_allItems);
     s_filter.clear();
     s_lockedItemsW = 0;
@@ -7363,8 +7611,38 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     if (!preview) Apps_Refresh(s_hwnd);  // 打字筛选时要搜的所有应用，在后台先读好
     FitTiles();
     FitScreen();
+    // 布局排好以后才知道图标实际画多大（格子空的时候会自动放大）。和取图标时不一样就按实际大小再取一遍，
+    // 这样贴上去是 1:1，不用再缩放，图标不会发虚
+    if (IconPx() != firstIconPx) {
+        s_allItems =
+            WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor)) : std::vector<Tile>();
+        s_items = GroupTiles(s_allItems);
+    }
     UpdatePlacement();
-
+    if (!preview && g_settings.debugLog) {  // 诊断：托盘格子画在哪，方便核对右键命中（见 WM_RBUTTONUP 的日志）
+        PointF o = TrayOrigin();
+        Log(L"LAYOUT pos=(%d,%d) size=%dx%d cells=%d page=%d origin=(%.0f,%.0f) cell=%.0fx%.0f k=%.3f t=(%.1f,%.1f) "
+            L"vertical=%d",
+            s_pos.x, s_pos.y, s_width, s_height, TrayCells(), s_trayPage + 1, o.X, o.Y, s_L.cellW, s_L.cellH,
+            s_L.modK[kModTray], s_L.modT[kModTray].X, s_L.modT[kModTray].Y, Vertical() ? 1 : 0);
+        // 右键验证用：窗口格子那一片、格子之间的一个缝、音量槽中间、第一个 Wi-Fi/蓝牙按钮的位置（客户端坐标）
+        RectF items = Vertical()
+                          ? RectF(s_L.modC[kModWindows] - s_L.wTile / 2, s_L.itemsY, s_L.wTile, s_L.itemsW)
+                          : RectF(s_L.itemsX, s_L.modC[kModWindows] - s_L.wTile / 2, s_L.itemsW, s_L.wTile);
+        PointF vol = PointF(-1, -1);
+        if (s_sliderOn[0]) {
+            vol = Vertical() ? PointF(s_sliders[0].c, (s_sliders[0].a0 + s_sliders[0].a1) / 2)
+                             : PointF((s_sliders[0].a0 + s_sliders[0].a1) / 2, s_sliders[0].c);
+            if (s_sliders[0].pill) vol = ModToActual(PillModuleOf(0), vol);
+        }
+        PointF radio = s_radioCount > 0 ? PointF(s_radioRects[0].X + s_radioRects[0].Width / 2,
+                                                s_radioRects[0].Y + s_radioRects[0].Height / 2)
+                                       : PointF(-1, -1);
+        Log(L"GEOM items=(%.0f,%.0f,%.0f,%.0f) tilesX=%.0f tilesY=%.0f tile=%.0f gap=%.0f vis=%d first=%d vol=(%.0f,%.0f) "
+            L"radio=(%.0f,%.0f)",
+            items.X, items.Y, items.Width, items.Height, s_L.tilesX, s_L.tilesY, s_L.wTile, s_L.wGap, s_visible, s_first,
+            vol.X, vol.Y, radio.X, radio.Y);
+    }
     // 截下玻璃后面的屏幕内容：这时弹窗自己不能在屏幕上
     if (IsWindowVisible(s_hwnd)) {
         ShowWindow(s_hwnd, SW_HIDE);
@@ -7406,7 +7684,7 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
             panel.top, panel.right, panel.bottom, s_bounds.left, s_bounds.top, s_bounds.right, s_bounds.bottom,
             s_items.size(), s_tray.size());
     }
-    if (preview || hover || companion || openedStartOn) {
+    if (preview || hover || companion || openedStartOn || pinned) {
         ShowWindow(s_hwnd, SW_SHOWNOACTIVATE);
         if (hover) {
             s_hoverOpen = true;
@@ -7426,18 +7704,25 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     if (!preview) Attention_Update();  // 这块屏上提醒的光让给迷你任务栏
 }
 
-// 鼠标在不在这块屏幕上这一条迷你任务栏那条边上（最外面一排像素）。另一条只在设的是底部和侧边一起时才这样弹出
-bool AtPopupEdge(POINT pt, HMONITOR mon) {
+// 点在不在这一块屏幕上这条边的最外面若干像素（设置里的“距边缘多远”）：
+// 范围也限定在这块屏幕里，别的屏幕同一行不算
+bool PointAtEdge(POINT pt, HMONITOR mon, int edge) {
     MONITORINFO mi = {sizeof(mi)};
-    if (!GetMonitorInfoW(mon, &mi)) return false;
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    const RECT& m = mi.rcMonitor;
+    int band = std::clamp(g_settings.edgePopupPx, kMinEdgePopupPx, kMaxEdgePopupPx);
+    if (edge == kEdgeLeft) return pt.x < m.left + band && pt.y >= m.top && pt.y < m.bottom;
+    if (edge == kEdgeRight) return pt.x >= m.right - band && pt.y >= m.top && pt.y < m.bottom;
+    return pt.y >= m.bottom - band && pt.x >= m.left && pt.x < m.right;
+}
+
+// 鼠标在不在这块屏幕上这一条迷你任务栏那条边上：是的话返回是哪条边，不是返回 -1
+int PopupEdgeAt(POINT pt, HMONITOR mon) {
     int placed = kEdgeBottom, align = kAlignSystem, offset = 500;
     PopupPlaceFor(mon, placed, align, offset);
-    if (s_cur >= PopupBarCount(placed)) return false;
+    if (s_cur >= PopupBarCount(placed)) return -1;
     int edge = PopupPanelEdge(placed, s_cur);
-    const RECT& m = mi.rcMonitor;
-    if (edge == kEdgeLeft) return pt.x <= m.left;
-    if (edge == kEdgeRight) return pt.x >= m.right - 1;
-    return pt.y >= m.bottom - 1;
+    return PointAtEdge(pt, mon, edge) ? edge : -1;
 }
 
 bool CursorHidden() {
@@ -7445,23 +7730,29 @@ bool CursorHidden() {
     return GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING);
 }
 
-// 任务栏藏着时鼠标在迷你任务栏那条边上停一下就弹出。按着鼠标键（在拖东西）、光标藏着、
-// 前台是那块屏上全屏的游戏或视频时不弹；弹过一次以后鼠标要先离开那条边
+// 鼠标在迷你任务栏那条屏幕边上停一下就弹出。系统任务栏正好也停在这条边上、又没藏起来时不弹（鼠标停的是它）。
+// 按屏幕分别记：在一块屏幕上弹过以后，要离开那条边才会在它上面再弹；鼠标直接移到另一块屏幕的边上时，
+// 那块屏幕照样弹。按着鼠标键（在拖东西）、光标藏着、前台是那块屏上全屏的游戏或视频时不弹
 void WatchEdge() {
-    if (!g_settings.edgePopup || s_open || !Fullscreen_TaskbarHidden()) {
+    if (!g_settings.edgePopup || s_open) {
         s_edgeSince = 0;
         return;
     }
     POINT pt;
     if (!GetCursorPos(&pt)) return;
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
-    if (!mon || !AtPopupEdge(pt, mon) || Taskbar_IsShownOn(mon)) {
+    int edge = mon ? PopupEdgeAt(pt, mon) : -1;
+    if (edge < 0 || Taskbar_ShownOnEdge(mon, edge)) {
         s_edgeSince = 0;
         s_edgeArmed = true;
         return;
     }
+    if (!s_edgeArmed && mon == s_edgeArmedOn) {  // 刚在这块屏幕上弹过，鼠标还没离开它这条边
+        s_edgeSince = 0;
+        return;
+    }
     HWND fg = GetForegroundWindow();
-    if (!s_edgeArmed || MouseButtonDown() || CursorHidden() ||
+    if (MouseButtonDown() || CursorHidden() ||
         (IsFullscreenApp(fg) && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == mon)) {
         s_edgeSince = 0;
         return;
@@ -7471,9 +7762,10 @@ void WatchEdge() {
         s_edgeSince = now ? now : 1;
         return;
     }
-    if (now - s_edgeSince < kEdgeDwellMs) return;
+    if (now - s_edgeSince < static_cast<DWORD>(g_settings.edgePopupDwellMs)) return;
     s_edgeSince = 0;
     s_edgeArmed = false;
+    s_edgeArmedOn = mon;
     Log(L"鼠标停在屏幕边上：弹出迷你任务栏%ls", s_cur ? L"（另一条）" : L"");
     Open(false, false, true);
 }
@@ -7491,7 +7783,9 @@ void WatchHoverLeave() {
     POINT pt{};
     if (!GetCursorPos(&pt)) return;
     RECT r = {s_pos.x, s_pos.y, s_pos.x + s_width, s_pos.y + s_height};
-    if (PtInRect(&r, pt) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone || s_trayMode) {
+    // 鼠标还停在这条边上（面板对着的这段不在这儿，比如对齐在屏幕另一头）就先不收：离开这条边才收
+    if (PtInRect(&r, pt) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone || s_trayMode ||
+        PointAtEdge(pt, s_monitor, s_edge)) {
         s_hoverAwayAt = 0;
         return;
     }
@@ -7539,30 +7833,137 @@ void ShowCompanions() {
 }
 
 // 主的那条（两条一起时连另一条）弹出来
-void ShowMain() {
+void ShowMain(bool pinned = false) {
     InPanel main(0);
-    Open(false);
+    Open(false, false, false, false, nullptr, -1, pinned);
     if (s_multiBar) ShowCompanions();
     else MakeRoomForBottom();
 }
 
+// 长显时要开着的那些条：主屏幕按设置（底部和侧边一起时是好几条），其它屏幕各一条，
+// 放在那块屏幕自己设的那条边上（没单独设时是底边）
+struct PinnedBar {
+    HMONITOR monitor;
+    int edge;
+    int placed;
+};
+
+int CollectPinnedBars(PinnedBar* bars, int max) {
+    std::vector<HMONITOR> monitors = MonitorsInOrder();
+    if (monitors.empty() || max <= 0) return 0;
+    // 主屏幕：已经开着的那条在哪块屏幕上就还用哪块，免得改个设置常驻的那条就跟着前台窗口跑
+    HMONITOR main = nullptr;
+    {
+        InPanel in(0);
+        if (s_open && !s_preview) main = s_monitor;
+    }
+    if (!main) main = MonitorForPopup(GetForegroundWindow(), false);
+    if (!main || std::find(monitors.begin(), monitors.end(), main) == monitors.end()) main = monitors.front();
+
+    int count = 0;
+    int edge = kEdgeBottom, align = kAlignSystem, offset = 500;
+    PopupPlaceFor(main, edge, align, offset);
+    for (int bar = 0; bar < PopupBarCount(edge) && count < max; ++bar)
+        bars[count++] = {main, PopupPanelEdge(edge, bar), edge};
+    for (HMONITOR mon : monitors) {
+        if (mon == main || count >= max) continue;
+        int other = kEdgeBottom, otherAlign = kAlignSystem, otherOffset = 500;
+        PopupPlaceFor(mon, other, otherAlign, otherOffset);
+        // 其它屏幕只放一条：设成底部 + 侧边时用带开始按钮的那条
+        if (PopupBarCount(other) > 1) other = PopupPanelEdge(other, 0);
+        bars[count++] = {mon, other, other};
+    }
+    return count;
+}
+
+// 现在开着的（不算设置窗口里的预览）是不是正好就这些条
+bool SamePinnedBars(const PinnedBar* bars, int count) {
+    bool matched[kPopupPanelCount] = {};
+    int open = 0;
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_open || s_preview) continue;
+        ++open;
+        int hit = -1;
+        for (int i = 0; i < count; ++i)
+            if (!matched[i] && bars[i].monitor == s_monitor && bars[i].edge == s_edge && bars[i].placed == s_placed)
+                hit = i;
+        if (hit < 0) return false;
+        matched[hit] = true;
+    }
+    return open == count;
+}
+
+// 每块屏幕各弹一条（长显）。0 – 2 号面板留给主屏幕那几条，其它屏幕从 3 号起
+void ShowPinnedBars(const PinnedBar* bars, int count) {
+    if (count <= 0) return;
+    const int mainBars = std::min(count, PopupBarCount(bars[0].placed));
+    HWND prev = nullptr;
+    int spare = 3;
+    for (int i = 0; i < count; ++i) {
+        const int panel = i < mainBars ? i : spare++;
+        if (panel >= kPopupPanelCount) break;
+        InPanel in(panel);
+        s_keepPrevForeground = i == 0 ? nullptr : prev;
+        s_forceMonitor = bars[i].monitor;
+        if (i >= mainBars) s_forceEdge = bars[i].edge;
+        Open(false, false, false, i > 0, nullptr, bars[i].placed, true);
+        s_forceEdge = -1;
+        s_forceMonitor = nullptr;
+        if (i == 0) prev = s_prevForeground;
+    }
+}
+
+// 显示方式：长显时每块屏幕都把迷你任务栏一直开着，改回弹出就收起来
+void ApplyShowMode() {
+    if (g_settings.showMode != kShowAlways) {
+        if (!g_pinnedMode) return;
+        g_pinnedMode = false;
+        Popup_Hide();
+        return;
+    }
+    g_pinnedMode = true;
+    PinnedBar bars[kPopupPanelCount];
+    const int count = CollectPinnedBars(bars, kPopupPanelCount);
+    if (count <= 0) return;
+    if (SamePinnedBars(bars, count)) return;  // 已经开着，接着显示
+    // 屏幕、弹在哪条边变了：全收起来，按新的重新弹
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (s_open && !s_preview) HideNow();
+    }
+    ShowPinnedBars(bars, count);
+}
+
 }  // namespace
 
-void Popup_Show() { ShowMain(); }
+void Popup_Show() {
+    if (g_pinnedMode) {  // 长显：每块屏幕都弹出来
+        ApplyShowMode();
+        return;
+    }
+    ShowMain();
+}
 
 void Popup_Configure() {
     FinishEditing(false);
     for (int panel : kPanelSlots) {
+        if (panel >= 3) continue;  // 3 号往上只给长显时其它屏幕用，不监听屏幕边
         InPanel in(panel);
         if (!s_hwnd) continue;
-        if (g_settings.edgePopup) {
-            SetTimer(s_hwnd, kTimerEdge, kEdgeWatchMs, nullptr);
+        if (g_settings.edgePopup && g_settings.showMode != kShowAlways) {
+            // 停留时间短的时候看勤一点，才弹得准
+            int watch =
+                std::clamp(g_settings.edgePopupDwellMs / 4, static_cast<int>(kEdgeWatchMinMs), static_cast<int>(kEdgeWatchMs));
+            SetTimer(s_hwnd, kTimerEdge, static_cast<UINT>(watch), nullptr);
         } else {
             KillTimer(s_hwnd, kTimerEdge);
             s_edgeSince = 0;
+            s_edgeArmed = true;
         }
     }
     Media_Configure(AnyModuleSet(&ModuleSet::media), s_panelHwnd[0]);
+    ApplyShowMode();
 }
 
 void Popup_Refresh() {
@@ -7570,6 +7971,23 @@ void Popup_Refresh() {
         InPanel in(panel);
         Redraw();
     }
+}
+
+// 快捷键：切换“显示快捷方式”，开着的话迷你任务栏马上换成新的格子
+void Popup_ToggleShowShortcuts() {
+    g_settings.showPinnedApps = !g_settings.showPinnedApps;
+    SaveSettings();
+    Pinned_ClearCache();
+    SettingsDialog_SettingsChanged();  // 设置窗口开着的话，那个开关跟着变
+    ReloadPinnedTiles();
+}
+
+// 快捷键：在长显和弹出之间切换
+void Popup_ToggleShowMode() {
+    g_settings.showMode = g_settings.showMode == kShowAlways ? kShowPopup : kShowAlways;
+    SaveSettings();
+    SettingsDialog_SettingsChanged();  // 设置窗口开着的话，“显示方式”跟着变
+    Popup_Configure();                 // 长显：马上弹出来常驻；改回弹出：收起来，边上弹出的监听跟着恢复
 }
 
 HMONITOR Popup_Monitor() {
@@ -7581,6 +7999,7 @@ HMONITOR Popup_Monitor() {
 }
 
 void Popup_NextScreen() {
+    if (g_pinnedMode) return;  // 长显：每块屏幕都有，不用换
     InPanel main(0);
     if (!s_hwnd) return;
     if (GetSystemMetrics(SM_CMONITORS) < 2) {  // 只有一块屏幕：和弹出迷你任务栏的快捷键一样
@@ -7677,6 +8096,7 @@ void Popup_DisplayChanged() {
         InPanel in(panel);
         if (s_hwnd && s_open) HideNow();  // 位置、大小都是按原来的屏幕算的
     }
+    if (g_pinnedMode) ApplyShowMode();  // 长显：按接上 / 拔掉以后的屏幕重新弹出来
 }
 
 PopupLook LookFromSettings() {
@@ -7784,6 +8204,7 @@ void PreviewOne(int percent, int edge, int align, bool hold) {
 // 收起这一条（有收起动画）
 void HideOne() {
     if (!s_open) return;
+    if (g_pinnedMode && !s_preview) return;  // 长显：不自动收起（设置里的预览照常收起）
     if (s_editing) FinishEditing(false);
     s_editHover = kPartNone;
     s_drag = kNone;

@@ -225,7 +225,7 @@ AppTarget ResolveAppTarget(HWND hwnd, const std::wstring& launch, const std::wst
     }
     if (exe.empty()) exe = PathFromImplicitAppId(appsId);
 
-    // 有显式 ID 的先查开始菜单：拿原样大小写的 ID（固定的应用记的是小写）、名称，桌面程序还有目标路径
+    // 有显式 ID 的先查开始菜单：拿原样大小写的 ID（自定义快捷方式记的是小写）、名称，桌面程序还有目标路径
     std::wstring id = !windowId.empty() ? windowId : !linkId.empty() ? linkId : appsId;
     AppsEntry entry;
     bool listed = LookupAppsFolder(id, entry);

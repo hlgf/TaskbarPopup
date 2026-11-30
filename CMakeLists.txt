@@ -12,6 +12,8 @@ add_executable(TaskbarPopup WIN32
     src/desktop_icons.cpp
     src/windows.cpp
     src/popup.cpp
+    src/hub.cpp
+    src/glass_menu.cpp
     src/glass.cpp
     src/levels.cpp
     src/settings_dialog.cpp

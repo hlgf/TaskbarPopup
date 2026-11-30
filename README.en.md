@@ -26,9 +26,11 @@ Right-click an app in the mini taskbar and tick "Don't hide taskbar when maximiz
 
 ### Hold Win for the mini taskbar
 
-Hold Win for 1 second (adjustable) to open the mini taskbar on your selected screen edges. The bottom edge is the default. The bar can show pinned apps, open windows, hidden tray icons, the clock, and system controls. A short press of Win still opens the Start menu.
+Hold Win for 1 second (adjustable) to open the mini taskbar on your selected screen edges. The bottom edge is the default. The bar can show pinned taskbar apps or custom shortcuts, open windows, hidden tray icons, the clock, and system controls. A short press of Win still opens the Start menu.
 
-When a pinned app opens, its windows appear with the other open windows, to the right of unopened pins on the bottom bar. Closing its last window returns the icon to its original place among the pins.
+Under Settings → Mini taskbar → Show, choose a Source: the default “Pinned taskbar apps” mirrors the system taskbar; “Custom shortcuts” uses the list below. In custom mode, use “+ Add shortcut” to add `.lnk`, `.url`, or `.exe` files. Click the × on a shortcut to remove it; the list order is the display order in the mini taskbar. Custom mode shows only the shortcuts in this list and does not add other open windows. You can also add from the “+” tile at the end of the mini taskbar, and right-click a shortcut to remove it.
+
+When a shortcut opens, its windows appear with the other open windows, to the right of unopened shortcuts on the bottom bar. Closing its last window returns the icon to its place in the configured order.
 
 Multiple windows from one app share a stacked icon. Hover or click the icon to see window titles and thumbnails. Hover a thumbnail for a larger preview, click it to switch to that window, or use its × button to close it. Scroll over the icon or the thumbnails to turn pages. Select the stacked icon with the keyboard and press Enter to switch by title.
 
@@ -68,7 +70,7 @@ Turn it on in Settings. While the taskbar is hidden, rest the mouse on the botto
 
 ### Type to filter
 
-Start typing once it's open to filter windows and pinned apps. Programs from the Start menu show up too. Press Enter to open.
+Start typing once it's open to filter windows and custom shortcuts. Programs from the Start menu show up too. Press Enter to open.
 
 ![Type to filter, including Start menu programs](docs/demo/en/filter.webp)
 
@@ -130,7 +132,7 @@ Download the ZIP for your architecture from Assets on the [Releases](../../relea
 | Action | Result |
 | --- | --- |
 | Hold Win / hotkey | Open / close |
-| Click an icon | Switch to the window, minimize it if active, or start the pinned app. Click a stacked icon to open thumbnails |
+| Click an icon | Switch to the window, minimize it if active, or start the custom shortcut. Click a stacked icon to open thumbnails |
 | Click a thumbnail / its × button | Switch to / close the corresponding window |
 | Shift + click | Open another window |
 | Right-click / Menu key | Right-click menu |
@@ -213,7 +215,7 @@ Requires C++17. From the repository root:
 | `src/hotkeys.cpp` | Hotkeys |
 | `src/thumbnail.cpp` | Window thumbnails |
 | `src/apps.cpp` | App list for type-to-filter |
-| `src/pinned.cpp` | Taskbar pinned list |
+| `src/pinned.cpp` | Taskbar pins / custom shortcut list |
 | `src/tray.cpp` | Hidden tray icons |
 | `src/app_menu.cpp` | Right-click menu |
 | `src/windows.cpp` | List windows, get icons |

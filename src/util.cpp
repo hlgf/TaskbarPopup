@@ -389,6 +389,51 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon) {
     return result;
 }
 
+// 高质量重画到指定大小（ARGB 位图，alpha 不会被当成预乘）
+static std::shared_ptr<Gdiplus::Bitmap> ResampleIcon(const std::shared_ptr<Gdiplus::Bitmap>& src, int w, int h) {
+    if (!src) return nullptr;
+    if (static_cast<int>(src->GetWidth()) == w && static_cast<int>(src->GetHeight()) == h) return src;
+    auto out = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(out.get());
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.DrawImage(src.get(), Gdiplus::Rect(0, 0, w, h));
+    }
+    return out;
+}
+
+// 图标缩到实际显示的像素大小：只在缩小时做一次高质量缩小。
+// 一次缩很多倍时 GDI+ 的双三次会跳采样出锯齿，所以先对半缩到两倍以内再缩一次
+std::shared_ptr<Gdiplus::Bitmap> FitIcon(const std::shared_ptr<Gdiplus::Bitmap>& src, int px) {
+    if (!src || px <= 0) return src;
+    int w = static_cast<int>(src->GetWidth()), h = static_cast<int>(src->GetHeight());
+    if (w == px && h == px) return src;
+    auto cur = src;
+    while (w > px * 2 && h > px * 2 && w > 2 && h > 2) {
+        w = std::max(px, (w + 1) / 2);
+        h = std::max(px, (h + 1) / 2);
+        cur = ResampleIcon(cur, w, h);
+    }
+    return ResampleIcon(cur, px, px);
+}
+
+// 画图标：位置和大小都落到整像素，用高质量插值。源位图就是按这个像素大小取的，1:1 贴上去不发虚；
+// 只有动画里格子临时变大变小时才真的缩放，那也是高质量的一次
+void DrawIcon(Gdiplus::Graphics& g, Gdiplus::Bitmap* bmp, const Gdiplus::RectF& r) {
+    if (!bmp) return;
+    int w = static_cast<int>(std::lround(r.Width)), h = static_cast<int>(std::lround(r.Height));
+    if (w < 1 || h < 1) return;
+    Gdiplus::RectF dest(std::floor(r.X + 0.5f), std::floor(r.Y + 0.5f), static_cast<float>(w), static_cast<float>(h));
+    Gdiplus::GraphicsState state = g.Save();
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.DrawImage(bmp, dest);
+    g.Restore(state);
+}
+
 double NowMs() {
     static const double freq = [] {
         LARGE_INTEGER f;

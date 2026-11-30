@@ -23,7 +23,7 @@
 namespace app {
 namespace {
 
-enum class State { Idle, Pending, Passthrough, Triggered };
+enum class State { Idle, Pending, Passthrough, Triggered, HubPending, HubTriggered };
 
 // 本程序注入的按键带这个标记，钩子见到就直接放行
 constexpr ULONG_PTR kInjectMarker = 0x54425055;
@@ -31,11 +31,14 @@ constexpr ULONG_PTR kInjectMarker = 0x54425055;
 // 主线程改设置，钩子线程读
 std::atomic<bool> s_enabled{true};
 std::atomic<int> s_thresholdMs{kDefaultLongPressMs};
+std::atomic<bool> s_hubEnabled{false};             // 长按 Ctrl+Win 弹出收纳集
+std::atomic<int> s_hubThresholdMs{kDefaultHubHoldMs};
 std::atomic<bool> s_taskbarHidden{false};  // 主线程：本程序藏着任务栏
 
 // 以下只在钩子线程里访问
 HHOOK s_hook = nullptr;
 UINT_PTR s_timer = 0;
+UINT_PTR s_hubTimer = 0;
 State s_state = State::Idle;
 DWORD s_winVk = 0;
 
@@ -97,6 +100,24 @@ void CALLBACK OnLongPressTimer(HWND, UINT, UINT_PTR timer, DWORD) {
 void StartTimer() {
     StopTimer();
     s_timer = SetTimer(nullptr, 0, static_cast<UINT>(s_thresholdMs.load()), OnLongPressTimer);
+}
+
+void StopHubTimer() {
+    if (s_hubTimer) KillTimer(nullptr, s_hubTimer);
+    s_hubTimer = 0;
+}
+
+void CALLBACK OnHubTimer(HWND, UINT, UINT_PTR timer, DWORD) {
+    if (timer != s_hubTimer) return;
+    StopHubTimer();
+    if (s_state != State::HubPending) return;
+    s_state = State::HubTriggered;
+    PostMessageW(g_mainWnd, WM_APP_HUB, 0, 0);
+}
+
+void StartHubTimer() {
+    StopHubTimer();
+    s_hubTimer = SetTimer(nullptr, 0, static_cast<UINT>(s_hubThresholdMs.load()), OnHubTimer);
 }
 
 // 按住 Win 时两次自动重复之间最长隔多久。一般不到 1 秒；开了“筛选键”的话重复延迟、间隔可以设到 2 秒
@@ -317,8 +338,10 @@ DWORD s_lastWinTime = 0;
 void ForgetLostWin(bool keyDown, DWORD time) {
     if (s_state == State::Passthrough && !(GetAsyncKeyState(static_cast<int>(s_winVk)) & 0x8000)) {
         s_state = State::Idle;
-    } else if (keyDown && s_state == State::Pending && time - s_lastWinTime > std::max<DWORD>(1500, RepeatGapLimit())) {
+    } else if (keyDown && (s_state == State::Pending || s_state == State::HubPending) &&
+               time - s_lastWinTime > std::max<DWORD>(1500, RepeatGapLimit())) {
         StopTimer();
+        StopHubTimer();
         s_state = State::Idle;
     }
 }
@@ -427,7 +450,8 @@ bool HandleKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
     if (isWin) {
         // 等 Win 松开的状态下，隔了很久又来一个 Win 按下：不是按住时的自动重复（最慢也几百毫秒一次），
         // 是上次松开没收到（松开时前台是管理员权限的程序、或者切到了锁屏 / UAC 界面）。从头开始，这次照常处理
-        if (down && k.vkCode == s_winVk && (s_state == State::Triggered || s_state == State::Passthrough) &&
+        if (down && k.vkCode == s_winVk &&
+            (s_state == State::Triggered || s_state == State::Passthrough || s_state == State::HubTriggered) &&
             k.time - s_lastWinTime > 1500 && k.time - s_lastWinTime > RepeatGapLimit())
             s_state = State::Idle;
         s_lastWinTime = k.time;
@@ -443,10 +467,21 @@ bool HandleKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
 
     switch (s_state) {
         case State::Idle:
-            if (!(s_enabled || s_taskbarHidden) || !isWin || !down) return false;
+            if (!(s_enabled || s_taskbarHidden || s_hubEnabled) || !isWin || !down) return false;
             s_winVk = k.vkCode;
-            // 别的软件注入的 Win，或者先按住了 Ctrl/Shift/Alt 的组合键：不干预
-            if ((k.flags & LLKHF_INJECTED) || ModifierHeld()) {
+            // 别的软件注入的 Win：不干预
+            if (k.flags & LLKHF_INJECTED) {
+                s_state = State::Passthrough;
+                return false;
+            }
+            // 先按住 Ctrl 再按 Win、按住不放：弹出收纳集
+            if (s_hubEnabled.load() && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
+                s_state = State::HubPending;
+                StartHubTimer();
+                return true;
+            }
+            // 先按住了 Ctrl/Shift/Alt 的组合键：不干预
+            if (ModifierHeld()) {
                 s_state = State::Passthrough;
                 return false;
             }
@@ -465,9 +500,37 @@ bool HandleKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
                 return true;
             }
             if (!down) return false;  // 之前就按着的键松开，与 Win 无关
+            // 按住 Win 以后才按下的 Ctrl：改成长按 Ctrl+Win，Ctrl 本身照常交给系统
+            if (s_hubEnabled.load() && (k.vkCode == VK_LCONTROL || k.vkCode == VK_RCONTROL)) {
+                StopTimer();
+                s_state = State::HubPending;
+                StartHubTimer();
+                return false;
+            }
             {
                 // 组合键：按顺序补发 Win 按下和当前这个键
                 StopTimer();
+                s_state = State::Passthrough;
+                INPUT in[2] = {KeyInput(s_winVk, 0, false, true),
+                               KeyInput(k.vkCode, k.scanCode, false, (k.flags & LLKHF_EXTENDED) != 0)};
+                SendInput(2, in, sizeof(INPUT));
+            }
+            return true;
+
+        case State::HubPending:
+            if (k.vkCode == s_winVk) {
+                if (down) return true;  // 按住时的自动重复
+                StopHubTimer();
+                s_state = State::Idle;
+                // 没按够时长就松开了：和平时短按 Win 一样
+                if (s_taskbarHidden) PostMessageW(g_mainWnd, WM_APP_WINTAP, s_winVk, 0);
+                else SendWinTap(s_winVk);
+                return true;
+            }
+            if (!down) return false;
+            {
+                // 中间按了别的键：当成 Ctrl+Win+这个键的组合键，先补发 Win 按下
+                StopHubTimer();
                 s_state = State::Passthrough;
                 INPUT in[2] = {KeyInput(s_winVk, 0, false, true),
                                KeyInput(k.vkCode, k.scanCode, false, (k.flags & LLKHF_EXTENDED) != 0)};
@@ -481,6 +544,11 @@ bool HandleKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
 
         case State::Triggered:
             if (k.vkCode != s_winVk) return false;  // 其它键放给弹窗（方向键、回车等）
+            if (!down) s_state = State::Idle;
+            return true;
+
+        case State::HubTriggered:
+            if (k.vkCode != s_winVk) return false;  // 其它键放给收纳集
             if (!down) s_state = State::Idle;
             return true;
     }
@@ -514,6 +582,7 @@ DWORD WINAPI HookThread(LPVOID param) {
     }
 
     StopTimer();
+    StopHubTimer();
     StopBindTimer();
     if (s_mouseHook) UnhookWindowsHookEx(s_mouseHook);
     s_mouseHook = nullptr;
@@ -555,9 +624,11 @@ void Hook_SetBindings(const std::vector<KeyBinding>& bindings) {
     if (s_thread) PostThreadMessageW(s_threadId, kMsgBindings, 0, 0);  // 还没启动的话启动时会取
 }
 
-void Hook_Configure(bool enabled, int thresholdMs) {
+void Hook_Configure(bool enabled, int thresholdMs, bool hubEnabled, int hubThresholdMs) {
     s_enabled = enabled;
     s_thresholdMs = thresholdMs;
+    s_hubEnabled = hubEnabled;
+    s_hubThresholdMs = hubThresholdMs;
 }
 
 void Hook_SetTaskbarHidden(bool hidden) { s_taskbarHidden = hidden; }

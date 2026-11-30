@@ -141,6 +141,8 @@ std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR 
         if (!e.aumid.empty() && GetClassNameStr(h) == L"ApplicationFrameWindow")
             e.icon = ShellItemIcon(L"shell:AppsFolder\\" + e.aumid, iconPx);
         if (!e.icon) e.icon = GetIcon(h, e.exePath, windowIcons);
+        // 窗口给的多半是 32 像素的老图标：先缩到实际显示的大小，画的时候就不用再缩
+        if (e.icon) e.icon = FitIcon(e.icon, iconPx);
         e.active = h == foreground || h == activeRoot;
         result.push_back(std::move(e));
     }
