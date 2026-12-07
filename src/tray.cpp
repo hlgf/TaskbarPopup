@@ -886,7 +886,21 @@ bool PlaceTrayMenu(HWND hwnd, const TrayMenuAnchor& anchor) {
         bool atAnchor = pos.x == frame.left && pos.y == frame.top;
         if (atAnchor && confirmed) return true;
         confirmed = atAnchor;
-        if (!atAnchor && (++moves > 3 || !SetWindowPos(hwnd, nullptr, pos.x, pos.y, 0, 0, flags))) return false;
+        if (!atAnchor) {
+            if (++moves > 3) {
+                Log(L"托盘：%ls 的菜单挪不动，程序自己又把位置改回去了", ClassOf(hwnd).c_str());
+                return false;
+            }
+            if (!SetWindowPos(hwnd, nullptr, pos.x, pos.y, 0, 0, flags)) {
+                // 提权运行的程序（火绒弹窗拦截、UniAccessLite 等）的窗口，普通权限挪不动（UIPI）
+                const DWORD err = GetLastError();
+                if (err == ERROR_ACCESS_DENIED)
+                    Log(L"托盘：%ls 的菜单挪不动：这个程序以管理员权限运行，本程序也要以管理员身份运行", ClassOf(hwnd).c_str());
+                else
+                    Log(L"托盘：%ls 的菜单挪不动（错误 %lu）", ClassOf(hwnd).c_str(), err);
+                return false;
+            }
+        }
         // 等目标线程应用位置。跨屏 DPI 变化也可能改变菜单大小。
         Sleep(30);
     }
@@ -918,15 +932,18 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
     const auto exe = Lower(job.app.exe);
     const auto name = FileName(job.app.exe);
     const ULONGLONG start = GetTickCount64();
+    ULONGLONG foregroundAt = 0;
+    ULONGLONG strayAt = 0;  // 属于该程序、却一直不在点击附近：有的程序弹的是自己画的别的窗口（面板），点已生效不用等
     do {
+        bool stray = false;
         for (HWND menu : TrayMenus()) {
             if (std::find(seen.begin(), seen.end(), menu) != seen.end()) continue;
-            if (MenuBelongsToApp(menu, exe) && !MenuAppearedNearClick(menu, trayPoint, job.anchor.at)) {
-                // 程序自己弹了东西，只是不在点的位置 / 不是系统菜单（比如自己有面板）：点已经生效，别接着等了
-                Log(L"托盘：%ls 弹出了自己的窗口（%ls），不再等", name.c_str(), ClassOf(menu).c_str());
-                return;
+            if (!MenuBelongsToApp(menu, exe)) continue;
+            if (!MenuAppearedNearClick(menu, trayPoint, job.anchor.at)) {
+                // 窗口还没挪到点击处（微信这类 Qt 菜单先建出来再定位），先记着，别立刻当成面板放弃
+                stray = true;
+                continue;
             }
-            if (!MenuAppearedNearClick(menu, trayPoint, job.anchor.at) || !MenuBelongsToApp(menu, exe)) continue;
             seen.push_back(menu);
             s_openMenu = menu;
             if (PlaceTrayMenu(menu, job.anchor)) {
@@ -935,9 +952,25 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
             }
             Log(L"托盘：%ls 的菜单位置未确认（%ls）", name.c_str(), ClassOf(menu).c_str());
         }
-        if (ForegroundIsApp(job.app.exe)) {  // 程序已经把前台拿走了：菜单（哪怕是它自己画的面板）应该出来了
-            Log(L"托盘：%ls 已经拿到前台，不等了", name.c_str());
-            return;
+        if (stray) {
+            if (!strayAt) strayAt = GetTickCount64();
+            if (GetTickCount64() - strayAt >= 400) {
+                Log(L"托盘：%ls 弹出了自己的窗口，不再等", name.c_str());
+                return;
+            }
+        } else {
+            strayAt = 0;
+        }
+        if (ForegroundIsApp(job.app.exe)) {
+            // 程序抢前台和菜单出来不是一回事：不少程序先拿前台、过一会儿才把菜单建出来（安全中心就是这样）。
+            // 直接不等的话菜单会留在系统托盘那边。再给一小会儿，等菜单出来
+            if (!foregroundAt) foregroundAt = GetTickCount64();
+            if (GetTickCount64() - foregroundAt >= 400) {
+                Log(L"托盘：%ls 已经拿到前台，不等了", name.c_str());
+                return;
+            }
+        } else {
+            foregroundAt = 0;
         }
         MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         MSG msg{};
@@ -1308,7 +1341,9 @@ bool Tray_IsMenuWindow(HWND hwnd) {
     if (cls == TOOLTIPS_CLASSW || cls == L"TopLevelWindowForOverflowXamlIsland" || cls == L"NotifyIconOverflowWindow" ||
         cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd") return false;
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE), ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    return (style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION && !(style & WS_DISABLED) &&
+    // 菜单得是顶层窗口，但不一定带 WS_POPUP：微信这类 Qt 程序弹出的菜单窗口（Qt…QWindowPopupSaveBits）
+    // 只有 WS_VISIBLE|WS_CLIPSIBLINGS|WS_CLIPCHILDREN，没有 WS_POPUP，按这个判会漏掉、菜单留在系统托盘那边。
+    return !(style & WS_CHILD) && (style & WS_CAPTION) != WS_CAPTION && !(style & WS_DISABLED) &&
            !(ex & (WS_EX_TRANSPARENT | WS_EX_APPWINDOW)) &&
            ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || GetWindow(hwnd, GW_OWNER)) && !IsCloaked(hwnd);
 }

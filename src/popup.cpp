@@ -4462,7 +4462,11 @@ void ActivateTray(int i, bool right) {
     TrayApp app = s_tray[i];
     TrayMenuAnchor anchor;
     if (right) {
-        POINT at = MenuAnchor(ModRect(kModTray, TrayCellRect(i)));
+        // 菜单要贴着这一格图标弹：按格子算，不能按整块面板的边算（面板还有一圈边距，菜单离图标差一截）
+        RectF cell = ModRect(kModTray, TrayCellRect(i));
+        float x = Vertical() ? (s_edge == kEdgeLeft ? cell.X + cell.Width + Px(4) : cell.X - Px(4))
+                             : cell.X + cell.Width / 2;
+        POINT at = {static_cast<LONG>(x), static_cast<LONG>(cell.Y)};
         if (ClientToScreen(s_hwnd, &at)) anchor = {at, s_edge};
         HideThumb();
         s_trayMode = true;
